@@ -34,7 +34,11 @@ public class PayOrderGatewayImpl implements IPayOrderGateway {
         payOrder.setStatus(PayStatus.PAID.getCode());
         payOrder.setPayTime(new Date());
         payOrder.setUpdateTime(new Date());
-        orderDao.changeOrderPaySuccess(payOrder);
+        int affectedRows = orderDao.changeOrderPaySuccess(payOrder);
+        if (affectedRows != 1) {
+            log.warn("支付订单状态更新未命中记录，orderNo={}", orderNo);
+            return false;
+        }
 
         log.info("支付订单状态更新为已支付，orderNo={}", orderNo);
         return true;

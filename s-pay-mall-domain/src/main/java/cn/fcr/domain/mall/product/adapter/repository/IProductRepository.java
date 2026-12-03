@@ -108,18 +108,8 @@ public interface IProductRepository {
     int decreaseStock(Long id, Integer quantity);
 
     /**
-     * 增加商品库存
-     * 用于订单取消或超时关单时恢复库存
-     *
-     * @param id       商品ID
-     * @param quantity 增加数量
-     * @return 影响行数，0 表示商品不存在
-     */
-    int increaseStock(Long id, Integer quantity);
-
-    /**
      * 查询所有上架商品的ID列表
-     * 用于库存预热时批量同步
+     * 用于首次安装库存缓存初始化及启动完整性检查
      *
      * @return 上架商品ID列表（status=1）
      */
@@ -127,7 +117,7 @@ public interface IProductRepository {
 
     /**
      * 查询单个商品的库存数量
-     * 用于库存同步时从数据库获取最新库存
+     * 用于管理员明确修改库存时读取数据库值
      *
      * @param productId 商品ID
      * @return 库存数量，若商品不存在返回 null

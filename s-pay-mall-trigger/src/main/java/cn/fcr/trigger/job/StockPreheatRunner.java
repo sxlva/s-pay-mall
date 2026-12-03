@@ -1,7 +1,6 @@
 package cn.fcr.trigger.job;
 
-import cn.fcr.domain.mall.product.adapter.repository.IProductRepository;
-import cn.fcr.domain.mall.product.gateway.IStockGateway;
+import cn.fcr.application.StockCacheApplicationService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
@@ -9,7 +8,6 @@ import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.Resource;
-import java.util.List;
 
 /**
  * 库存预热启动类
@@ -21,19 +19,15 @@ import java.util.List;
 @Order(2)
 public class StockPreheatRunner implements ApplicationRunner {
 
-    /** 商品仓储 */
+    /** 库存缓存初始化与完整性校验应用服务 */
     @Resource
-    private IProductRepository productRepository;
-
-    /** 库存网关 */
-    @Resource
-    private IStockGateway stockGateway;
+    private StockCacheApplicationService stockCacheApplicationService;
 
     /**
      * 应用启动后执行全量库存预热
      *
-     * <p>查询所有上架商品（status=1），批量同步库存到 Redis。
-     * 预热失败不影响应用启动，仅记录日志。
+     * <p>新库仅在没有订单与补偿任务时执行首次初始化；已有库只校验必需 Redis Key，
+     * 不以 MySQL 库存覆盖已有 Redis 数据。失败时库存哨兵进入 DEGRADED。
      * 执行顺序 Order=2（在默认管理员初始化之后）。</p>
      *
      * @param args 应用启动参数
@@ -43,26 +37,11 @@ public class StockPreheatRunner implements ApplicationRunner {
         log.info("【库存预热】开始执行全量库存预热...");
 
         try {
-            // 1. 查询所有上架商品ID
-            List<Long> activeProductIds = productRepository.queryAllActiveProductIds();
-
-            if (activeProductIds == null || activeProductIds.isEmpty()) {
-                log.info("【库存预热】无上架商品，跳过预热");
-                return;
-            }
-
-            log.info("【库存预热】查询到 {} 个上架商品，开始批量同步库存", activeProductIds.size());
-
-            // 2. 批量同步库存到 Redis
-            int successCount = stockGateway.batchSyncStock(activeProductIds);
-
-            // 3. 记录预热结果
-            log.info("【库存预热完成】总数={}, 成功={}, 失败={}",
-                    activeProductIds.size(), successCount, activeProductIds.size() - successCount);
+            stockCacheApplicationService.initializeOrValidate();
 
         } catch (Exception e) {
-            // 预热失败不影响应用启动，仅记录日志
-            log.error("【库存预热异常】预热失败，应用正常启动，Redis库存将在首次访问时懒加载", e);
+            // 失败不阻止应用启动；库存读写必须经 Redis 哨兵熔断，禁止用 MySQL 全量回灌已有缓存。
+            log.error("【商品库存缓存预热/校验失败】请核对 Redis 库存键与状态哨兵，并按库存恢复流程人工处置", e);
         }
     }
 }

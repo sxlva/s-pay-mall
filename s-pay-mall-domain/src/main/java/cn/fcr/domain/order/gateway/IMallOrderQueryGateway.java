@@ -70,4 +70,19 @@ public interface IMallOrderQueryGateway {
      * @return 影响行数，0 表示守卫拒绝（并发/重复流转）
      */
     int updateOrderStatusByOrderNo(String orderNo, String expectStatus, String targetStatus);
+
+    /**
+     * 查询指定订单状态下涉及的商品 ID。
+     *
+     * @param status 数据库订单状态
+     * @return 商品 ID 列表
+     */
+    List<Long> findProductIdsByOrderStatus(String status);
+
+    /**
+     * 判断数据库中是否存在订单，用于保护首次库存缓存初始化。
+     *
+     * @return 存在订单时为 true
+     */
+    boolean hasAnyOrders();
 }

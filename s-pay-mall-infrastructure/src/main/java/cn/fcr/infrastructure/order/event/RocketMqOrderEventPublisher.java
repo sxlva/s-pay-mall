@@ -3,7 +3,10 @@ package cn.fcr.infrastructure.order.event;
 import cn.fcr.domain.order.adapter.event.IOrderEventPublisher;
 import cn.fcr.domain.order.adapter.event.PaySuccessMessageEvent;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.client.producer.SendResult;
+import org.apache.rocketmq.client.producer.SendStatus;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Component;
 
 /**
@@ -11,9 +14,11 @@ import org.springframework.stereotype.Component;
  *
  * @author 傅崇睿
  */
-@Slf4j
 @Component
+@Slf4j
 public class RocketMqOrderEventPublisher implements IOrderEventPublisher {
+
+    private static final long SEND_TIMEOUT_MILLIS = 3000L;
 
     private final RocketMQTemplate rocketMQTemplate;
 
@@ -22,21 +27,15 @@ public class RocketMqOrderEventPublisher implements IOrderEventPublisher {
     }
 
     @Override
-    public void publishPaySuccess(String tradeNo, String orderNo) {
-        try {
-            // 消息契约统一为 PaySuccessMessageEvent.PaySuccessMessage（topic=order_paid）：
-            // userId 由消费方按 orderNo 反查，发布侧不携带
-            PaySuccessMessageEvent.PaySuccessMessage message = PaySuccessMessageEvent.PaySuccessMessage.builder()
-                    .tradeNo(tradeNo)
-                    .orderNo(orderNo)
-                    .build();
-            // P1-4：显式指定 3000ms 发送超时（convertAndSend 无超时重载，使用 syncSend + Message）
-            rocketMQTemplate.syncSend(PaySuccessMessageEvent.TOPIC,
-                    org.springframework.messaging.support.MessageBuilder.withPayload(message).build(), 3000L);
-            log.info("已发送支付成功消息到 RocketMQ: tradeNo={}, orderNo={}", tradeNo, orderNo);
-        } catch (Exception e) {
-            log.error("发送支付成功消息失败，但不影响订单状态更新: tradeNo={}, orderNo={}, error={}",
-                    tradeNo, orderNo, e.getMessage());
+    public void publishPaySuccess(PaySuccessMessageEvent.PaySuccessMessage message) {
+        SendResult result = rocketMQTemplate.syncSend(PaySuccessMessageEvent.TOPIC,
+                MessageBuilder.withPayload(message).build(), SEND_TIMEOUT_MILLIS);
+        if (result == null || result.getSendStatus() != SendStatus.SEND_OK) {
+            throw new IllegalStateException("RocketMQ 未确认支付成功事件: eventId="
+                    + message.getEventId() + ", orderNo=" + message.getOrderNo()
+                    + ", sendStatus=" + (result == null ? null : result.getSendStatus()));
         }
+        log.info("支付成功事件已获 RocketMQ SEND_OK 确认: eventId={}, orderNo={}",
+                message.getEventId(), message.getOrderNo());
     }
 }

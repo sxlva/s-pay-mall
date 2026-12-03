@@ -8,12 +8,12 @@ import cn.fcr.domain.order.model.entity.OrderItemEntity;
 import cn.fcr.domain.order.model.entity.OrderState;
 import cn.fcr.domain.order.service.IOrderStateMachineService;
 import cn.fcr.domain.order.model.vo.PayStatus;
+import cn.fcr.types.exception.AppException;
 
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * 订单状态机服务实现，封装状态转换业务规则，确保 order_main 和 pay_order 状态一致性。
- * 支付成功后同步扣减 MySQL 库存（最终一致性）。
+ * 订单状态机服务实现，封装状态转换业务规则，确保支付事务内 order_main、pay_order 与 MySQL 库存一致更新。
  *
  * @author 傅崇睿
  */
@@ -54,11 +54,17 @@ public class OrderStateMachineServiceImpl implements IOrderStateMachineService {
             log.warn("【状态机】订单状态已被并发事务流转，拒绝重复支付处理，orderNo=" + orderNo);
             return false;
         }
+        if (orderUpdated != 1) {
+            throw new IllegalStateException("订单状态条件更新影响行数异常，orderNo="
+                    + orderNo + ", affectedRows=" + orderUpdated);
+        }
 
-        // 更新 pay_order 状态为 PAID
-        payOrderGateway.updatePayStatusToPaid(orderNo);
+        // 支付单必须和主单、库存在同一事务内完成更新。
+        if (!payOrderGateway.updatePayStatusToPaid(orderNo)) {
+            throw new IllegalStateException("支付单状态更新失败，订单支付事务回滚，orderNo=" + orderNo);
+        }
 
-        // 同步扣减 MySQL 库存（确保 Redis 预扣结果持久化到 DB）
+        // 在支付事务内扣减 MySQL 库存；任一商品失败均抛异常回滚全部状态和库存变更。
         syncDBStockForPaySuccess(order);
 
         log.info("【状态机】支付成功状态更新完成，orderNo=" + orderNo);
@@ -74,8 +80,7 @@ public class OrderStateMachineServiceImpl implements IOrderStateMachineService {
      */
     private void syncDBStockForPaySuccess(OrderEntity order) {
         if (order.getItems() == null || order.getItems().isEmpty()) {
-            log.warn("【库存同步】订单无子项，跳过库存同步，orderNo=" + order.getOrderNo());
-            return;
+            throw new IllegalStateException("订单无商品项，无法完成支付库存扣减，orderNo=" + order.getOrderNo());
         }
 
         for (OrderItemEntity item : order.getItems()) {
@@ -83,15 +88,15 @@ public class OrderStateMachineServiceImpl implements IOrderStateMachineService {
             Integer quantity = item.getQuantity();
 
             if (productId == null || quantity == null) {
-                log.warn("【库存同步】订单项数据异常，跳过，orderNo=" + order.getOrderNo() + ", item=" + item);
-                continue;
+                throw new IllegalStateException("订单项数据异常，无法完成支付库存扣减，orderNo="
+                        + order.getOrderNo() + ", item=" + item);
             }
 
             boolean success = stockGateway.syncDBStockDeduct(productId, quantity);
             if (!success) {
-                log.warn("【库存同步】DB库存扣减失败，productId=" + productId + ", quantity=" + quantity + ", orderNo=" + order.getOrderNo());
-                // 注意：这里不抛出异常，因为 Redis 已预扣成功，DB 扣减失败可能是并发场景下的正常情况
-                // 可以考虑加入补偿机制或告警通知
+                log.error("【库存同步】DB库存扣减失败，终止支付事务，productId={}, quantity={}, orderNo={}",
+                        productId, quantity, order.getOrderNo());
+                throw new AppException("STOCK_INSUFFICIENT", "商品库存扣减失败，支付处理未完成");
             }
         }
     }
@@ -176,47 +181,7 @@ public class OrderStateMachineServiceImpl implements IOrderStateMachineService {
             payOrderGateway.closePayOrder(orderNo);
         }
 
-        // P1-2：库存恢复不在事务内执行，由调用方在事务提交后调用 restoreStockForCancel(orderNo)
-
         log.info("【状态机】取消订单状态更新完成，orderNo=" + orderNo);
         return true;
-    }
-
-    @Override
-    public void restoreStockForCancel(String orderNo) {
-        OrderEntity order = mallOrderQueryGateway.findByOrderNo(orderNo);
-        if (order == null) {
-            log.warn("【库存恢复】订单不存在，跳过库存恢复，orderNo=" + orderNo);
-            return;
-        }
-        restoreStockForCancel(order);
-    }
-
-    /**
-     * 恢复库存（取消待支付订单）
-     * 用户主动取消或超时关单时调用，仅恢复 Redis 预扣库存。
-     * cancel 守卫仅允许 INIT（待支付）状态流转（设计文档 module-order-pay.md §四），
-     * 此时尚未同步扣减 MySQL 库存，故无需恢复 MySQL
-     *
-     * @param order 订单实体
-     */
-    private void restoreStockForCancel(OrderEntity order) {
-        if (order.getItems() == null || order.getItems().isEmpty()) {
-            log.warn("【库存恢复】订单无子项，跳过库存恢复，orderNo=" + order.getOrderNo());
-            return;
-        }
-
-        for (OrderItemEntity item : order.getItems()) {
-            Long productId = item.getProductId();
-            Integer quantity = item.getQuantity();
-
-            if (productId == null || quantity == null) {
-                continue;
-            }
-
-            // 恢复 Redis 库存
-            stockGateway.restoreStock(productId, quantity);
-            log.info("【库存恢复】Redis库存已恢复，productId=" + productId + ", quantity=" + quantity + ", orderNo=" + order.getOrderNo());
-        }
     }
 }

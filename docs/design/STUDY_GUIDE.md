@@ -28,8 +28,8 @@ s-pay-mall 是一个**前后端分离的电商商城系统**，用户侧支持�
   → 浏览/加购（你要买什么）
   → 下单（Redis 预扣库存 + MySQL 落单，一个事务）
   → 支付宝支付（唤起收银台）
-  → 支付宝异步回调（验签 + 金额校验 + 状态机推进，一个事务）
-  → RocketMQ 异步处理（当前实际职责：微信模板消息通知）
+  → 支付宝异步回调（验签 + 金额校验 + 状态机推进 + Outbox 写入，一个事务）
+  → Outbox Job 至少一次投递 RocketMQ（当前实际职责：微信模板消息通知）
   → 30 分钟不付钱？延时消息触发超时关单（关单前先问支付宝"他到底付没付"）
   → 消息丢了/重试耗尽了？定时 Job 补偿 + DLQ 告警 + 人工介入
 ```
@@ -60,7 +60,7 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 |---|------|------------|----------|
 | 1 | 微信扫码登录 | 前端取 ticket → 微信 SCAN 回调 → Redis 存 JWT → 前端轮询取走 | 异步事件如何通知浏览器（轮询）、一次性凭证 |
 | 2 | 下单 | 购物车 → Redis 预扣库存 → 事务落单 → 发延时关单消息 | 幂等（防重复下单）、库存不超卖、失败回滚 |
-| 3 | 支付回调 | 支付宝 POST → 验签 → 金额校验 → 状态机推进（事务内）→ 事务外发 MQ | 验签防伪造、重复回调幂等、事件不重复发布 |
+| 3 | 支付回调 | 支付宝 POST → 验签 → 金额校验 → 状态机推进与 Outbox 写入（事务内）→ Job 事务外发 MQ | 验签防伪造、重复回调幂等、事件可靠重投 |
 | 4 | MQ 异步处理 | order_paid 消息 → 消费幂等守门 → 状态推进（空转）→ 微信通知 | at-least-once 下的重复投递抑制（见 §八，不是"恰好一次"） |
 | 5 | 超时关单 | 30min 延时消息 → 支付宝二次确认 → 状态机关单（事务内）→ 事务外恢复 Redis 库存 | 关单与支付并发（钱已收不能关）、跨资源一致性 |
 
@@ -78,7 +78,7 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 | mall/cart | 购物车增删改查 | userId、productId | CartItemVO 列表 | 订单创建时读取 |
 | order（状态机） | 订单状态流转规则、支付单状态 | orderNo、事件 | 流转是否成功（boolean） | Application 层全部订单用例 |
 | order/gateway（支付） | 支付宝 SDK 封装：生成支付链接、验签、交易查询 | PayOrderEntity / 回调参数 | payUrl / 验签结果 / 交易状态 | PayOrderService、状态机、Job |
-| order/event | RocketMQ 事件发布 | tradeNo、orderNo | order_paid 消息 | 支付成功后（事务外） |
+| order/event | 支付事务写 Outbox，Job 事务外投递 | 稳定 eventId、tradeNo、orderNo | order_paid 消息 | 支付事务提交后由 Job 投递 |
 | trigger/listener | MQ 消费：支付成功、超时关单、DLQ 告警 | MQ 消息 | 业务调用 + ACK/重投 | RocketMQ broker |
 | trigger/job | 定时补偿：补单、兜底关单、库存预热、图片清理 | 调度触发 | 补偿调用 | Spring Scheduler |
 
@@ -172,7 +172,7 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 |---|------|----------|
 | 2.1 | 说清"异步通知"协议 | 为什么支付宝不直接同步返回结果；不回 success 会触发支付宝侧重试（**重试次数与间隔是支付宝平台协议参数，以官方文档为准**，本文不引用未核实数值） |
 | 2.2 | 画出回调处理链路（验签→金额校验→事务内状态机→事务外发事件） | 能指出每一步的源码行（OrderApplicationService.handleAlipayCallback L315-359） |
-| 2.3 | 讲清幂等四层防御 | 验签+金额校验→状态机条件更新→事件仅流转后发布→消费端 SETNX；每层能回答"去掉它会怎样" |
+| 2.3 | 讲清幂等四层防御 | 验签+金额校验→状态机条件更新→事件仅流转后写 Outbox→消费端 eventId 租约和 owner fencing；每层能回答"去掉它会怎样" |
 | 2.4 | 分析重复回调与晚到支付 | 重复回调：状态机影响行数 0 跳过；晚到支付（已 CANCELED）：error 日志 + 人工介入，不回滚不重试 |
 | 2.5 | 闭卷：回答 module-order-pay §七 考点表全部 9 问 | 同上 |
 
@@ -182,9 +182,9 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 |---|------|----------|
 | 3.1 | 说清为什么需要 MQ（而不是 new Thread） | 从进程崩溃、削峰、解耦三个角度各给一个本项目的具体场景 |
 | 3.2 | 画出 Topic 矩阵并逐个讲生产/消费方 | order_paid / order-timeout-topic / %DLQ% 三个 topic，生产者、消费者、消费组、maxReconsumeTimes 全对 |
-| 3.3 | 沿源码讲解"发送在事务外" | 能指出 changeOrderPaySuccess 中 transactionService 与 publish 的先后，并回答"发送失败会怎样"（§八场景 2，含前提 P1-P3） |
-| 3.4 | 分析重复消费与消费失败路径 | 消费幂等 SETNX 的三崩溃窗口（§八 W1/W2/W3）；重试 5 次进 DLQ → 告警监听 → 人工重放 |
-| 3.5 | 闭卷：口述 §八四场景速查表 + 三个崩溃窗口 | 每格能给出代码依据；broker 重试间隔等未实测参数如实标注待验证 |
+| 3.3 | 沿源码讲解 Outbox 投递 | 能指出支付状态、库存与 Outbox 在同一事务提交；Job 事务外发送并检查 SEND_OK，失败退避重试，说明重复投递窗口 |
+| 3.4 | 分析重复消费与消费失败路径 | PROCESSING 租约超时恢复、owner fencing、DONE 保留期及外部副作用重复窗口；重试 5 次进 DLQ → 告警监听 → 人工重放 |
+| 3.5 | 闭卷：口述 §八四场景速查表 + 租约故障边界 | 每格能给出代码依据；broker 重试间隔等未实测参数如实标注待验证 |
 | 3.6 | 延时关单三道防线 | 延时消息（30min，**项目配置** delayLevel=9）→ 关单前支付宝二次确认 → Job 40min 兜底；能回答每道防线防什么、防不住什么 |
 
 ### 阶段 4：库存与订单一致性（Day 6，对应 LEARN_ORDER_STOCK_CONSISTENCY.md）
@@ -195,7 +195,7 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 | 4.2 | Redis 与 DB 的一致性模型 | Redis 是事实源、DB 乐观锁（`decreaseStock` 条件更新）兜底；支付成功时同步扣 DB（syncDBStockForPaySuccess） |
 | 4.3 | 取消订单的库存恢复 | 为什么必须在事务提交后（P1-2：DB 回滚 Redis 无法回滚）；失败仅告警 |
 | 4.4 | 下单幂等三层防御 | requestId SETNX + order_no 唯一索引 + 状态机守卫；能演示重复提交（OrderCreateIdempotencyE2EIT 场景，【文档实测】，已于 2026-10-19 复跑通过） |
-| 4.5 | 补偿 Job 的扫描边界 | 能讲清 `queryNoPayNotifyOrder` 只扫 `pay_order = WAIT_PAY` 的超时单——这是"事件发送失败无补偿"缺口的精确边界（§八场景 2） |
+| 4.5 | 补偿 Job 与 Outbox 的边界 | 能区分 WAIT_PAY 主动查单/超时关单 Job 与 Outbox 事件重投；Outbox 记录不依赖 WAIT_PAY 扫描 |
 
 ### 阶段 5：升级路线与答辩面试（Day 7，对应 INTERVIEW_AND_DEFENSE.md）
 
@@ -249,7 +249,7 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 |------|----|------------------|
 | 1 | infra/order/event/RocketMqOrderEventPublisher.java | `publishPaySuccess` L25（syncSend 3000ms L34；catch-all 仅日志 L37-40 ←场景 2 缺口） |
 | 2 | infra/order/gateway/OrderPaymentGatewayImpl.java | `sendDelayCloseMessage` L35（delayLevel=9 即 30min L42，**项目配置**；失败仅日志但有 Job 兜底） |
-| 3 | trigger/listener/OrderPaidRocketListener.java | `onMessage` L42（SETNX 幂等 L48、异常 release+重投 L64-65、maxReconsumeTimes=5 L22；**成功路径不释放**，见 §八窗口分析） |
+| 3 | trigger/listener/OrderPaidRocketListener.java | `onMessage` 只委托 Application 消费服务；稳定 eventId 租约幂等、续期和 owner fencing 在 Application/Infrastructure |
 | 4 | trigger/listener/OrderTimeoutCloseRocketListener.java | `onMessage` L34 |
 | 5 | application/OrderApplicationService.java | `handleTimeoutCloseOrder` L470（支付宝二次确认 L478）、`sendPaySuccessNotification` L402 |
 | 6 | trigger/listener/DlqAlertListeners.java | 两个 DLQ 告警监听 L21-50 |
@@ -288,8 +288,8 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 |------|------|------|
 | 重复下单 | ✅ requestId SETNX（24h，PROCESSING/结果分态）+ `order_no` 唯一索引兜底 | OrderApplicationService L169-217 |
 | 支付宝重复回调 | ✅ 状态机条件更新（影响行数 0 跳过）+ 事件仅流转后发布（TD-6） | OrderStateMachineServiceImpl L51-56 |
-| MQ 重复投递 | ✅ 消费端 SETNX：**24h 窗口内的重复投递抑制**（非严格 exactly-once，见下方崩溃窗口分析） | OrderPaidRocketListener L47-66 |
-| ⚠️ 消费幂等键与业务非原子 | U-3 已登记：SETNX 与业务提交非同一事务，宕机中间态理论上可能漏处理/重复（窗口 W1/W3） | ROADMAP U-3 |
+| MQ 重复投递 | ✅ 活跃 `order_paid` 消费按稳定 `eventId` 使用 PROCESSING 租约、owner fencing 和 DONE 标记；仍非 exactly-once | OrderPaidMessageApplicationService；OrderEventIdempotencyGatewayImpl |
+| ⚠️ 外部通知与幂等状态非原子 | 微信通知成功但 DONE 写入失败，或 Redis 标记丢失，仍可能重复通知；通知方法内部吞掉异常也不会触发 Broker 重试 | OrderPaidMessageApplicationService；OrderApplicationService |
 
 ### 一致性
 
@@ -297,9 +297,9 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 |------|------|------|
 | DB 与 Redis 库存不一致 | ✅ Redis 为事实源；支付成功事务内同步扣 DB（乐观锁）；DB 失败仅告警 | OrderStateMachineServiceImpl L75-97 |
 | 取消订单库存恢复 | ✅ 事务提交后恢复 Redis（P1-2），失败仅 error 日志人工补偿 | OrderApplicationService L497-503 |
-| ⚠️ 订单已 PAID 但 order_paid 事件发送失败 | ❌ 无自动补偿：publish 失败仅日志（双重吞异常），且补单 Job 只扫 WAIT_PAY 单、扫不到已 PAID 单 → 微信通知丢失靠人工。**"不构成资损"仅在下方 P1-P3 前提下成立** | RocketMqOrderEventPublisher L37-40；NoPayNotifyOrderJob L85-96 |
+| 支付成功事件发送暂时失败 | ✅ 支付事务内写入 `order_event_outbox`；Job 领取后发送，失败退避重试；Broker 已接收但 DONE 回写失败可能重复投递 | OrderTransactionService；OrderOutboxApplicationService |
 | ⚠️ 延时关单消息发送失败 | ⚠️ 发送失败仅日志；40min Job 兜底关单覆盖（TD-7）——**此 topic 与 order_paid 不同，有补偿** | OrderPaymentGatewayImpl L44-46、NoPayNotifyOrderJob L103 |
-| 事务提交后、发消息前进程崩溃 | ❌ 无 outbox，同上一行缺口 | U-2 未实现 |
+| 支付事务提交后、Outbox Job 发送前进程崩溃 | ✅ Outbox 记录仍在，Job 后续可重试；不因此永久漏发 | `order_event_outbox`；OrderOutboxDispatchJob |
 
 ### 并发
 
@@ -314,31 +314,31 @@ Infrastructure 层（cn.fcr.infrastructure） 技术实现：MyBatis、Redis、R
 
 > **order_paid 当前唯一的业务副作用是"微信模板消息通知"**：可重入、无资金语义、丢失仅影响体验【代码推导】。
 > **order-timeout-topic 的职责是"超时关单触发器"**：发送失败有 Job 40min 兜底（TD-7）。
-> **禁止推广**：以下可靠性结论全部绑定当前职责划分。若未来把发货、结算、积分等**有资金或资源语义**的履约下沉到 MQ 消费端，"事件发送失败仅损失通知"的结论立即失效，缺口升级为资损级，必须先落实 U-2 outbox 或等价机制。
+> **禁止推广**：Outbox 只保证支付数据库事务与待发送事件原子一致，不保证消费端 exactly-once。若未来把发货、结算、积分等**有资金或资源语义**的履约下沉到 MQ 消费端，必须先完善消费者幂等与副作用边界。
 
 ### 消息可靠性四场景速查表（你的重点，逐项核对结论）
 
 | 场景 | 机制（代码依据） | 当前结果 | 兜底与缺口 | 证据级别 |
 |------|------------------|----------|------------|----------|
 | **1. 事务提交失败** | 异常穿透 → `GlobalExceptionHandler` 0001 JSON → 支付宝收到非 success 触发其侧重试；且 Job 补单（WAIT_PAY>5min 主动查单）最终驱动履约 | 订单保持 INIT，经重投或补单最终履约 | 双层兜底，无缺口。支付宝的重试次数/间隔是**平台协议参数，以官方文档为准**，本文不引用未核实数值（module-order-pay 转述"24h/7 次"→【待验证 C-6】） | 代码推导；重放行为【文档实测】（AlipayNotifyE2EIT，已于 2026-10-19 复跑通过） |
-| **2. 提交成功、发送失败**（含发送前崩溃） | publish 双重吞异常（OrderApplicationService L386-391；Publisher L37-40）；补单 Job 扫描条件为 WAIT_PAY，扫不到已 PAID 单 | 订单 PAID 正确；消息不存在 → **微信通知丢失** | 无自动补偿，人工看日志兜底。"不构成资损"**仅在 P1-P3 前提成立时有效**（见下） | 代码推导 |
-| **3. 发送成功、消费失败** | catch → release 幂等键 → 抛异常 → broker 重试（maxReconsumeTimes=5，**项目配置**）→ DLQ → 告警监听 ERROR 日志 | 重试期间 paySuccess 幂等空转，无资金副作用；耗尽进死信 + 告警 | 人工控制台重放；自动化重放 ❌ 未实现（U-5 二期）。⚠️ 若消费端**宕机**（未走 catch），幂等键残留 PROCESSING → 重放被误跳（窗口 W1）。**补充边界**：释放幂等键并触发 broker 重试的路径，仅适用于异常实际传播到 Listener 的情况——`sendPaySuccessNotification` 内部吞掉的通知发送异常（OrderApplicationService L425-427）不会传播到 Listener：此时 Listener 正常返回、消息被确认，微信通知失败不会自动触发重试，且无独立补偿机制【代码推导】 | 代码推导；broker 重试间隔/DLQ 转移时机【待验证 C-5】 |
-| **4. 消费成功、确认失败**（未 ACK/消费端宕机） | 成功路径幂等键不释放（24h TTL，OrderPaidRocketListener L47-53 注释明确）；重投 → SETNX 拦截 → 正常 return → ACK | **24h 窗口内**重复投递被抑制 | 窗口 W3（>24h 迟到重投，理论场景）→ 通知重复发送，无资金后果（当前职责边界下） | 代码推导；broker 重投窗口【待验证 C-5】 |
+| **2. 提交成功、发送失败**（含发送前崩溃） | Outbox 记录与支付状态同事务提交；发送失败保留记录并退避重试 | 待发送事件不会因一次失败或进程崩溃永久丢失 | MySQL/Job 长期不可用仍需运维处理；Broker 接收后 DONE 回写失败允许重复投递 | 代码推导 |
+| **3. 发送成功、消费失败** | Application 异常时当前 owner 释放租约并抛异常 → Broker 重试（maxReconsumeTimes=5，**项目配置**）→ DLQ → 告警监听 ERROR 日志 | 消费失败可重试；进程崩溃未释放时，PROCESSING 租约到期后可由其他消费者重新领取 | 人工控制台重放；自动化重放 ❌ 未实现（U-5 二期）。`sendPaySuccessNotification` 内部吞掉的通知异常不会传播到 Listener，失败不自动触发重试且无独立补偿机制【代码推导】 | 代码推导；broker 重试间隔/DLQ 转移时机【待验证 C-5】 |
+| **4. 消费成功、确认失败**（未 ACK/消费端宕机） | 同一稳定 eventId 重投；DONE 在 Redis 保留期内拦截副作用并 ACK | DONE 保留 24h 时可阻止重复通知 | Redis 数据丢失或 DONE 过期后，重复通知仍可能发生；外部副作用无法与幂等标记原子提交 | 代码推导；broker 重投窗口【待验证 C-5】 |
 
 **前提 P1-P3（"场景 2 不构成资损"的适用边界）**：
 
 - **P1（职责边界）**：order_paid 当前唯一副作用是微信通知，无资金/库存语义；资金语义的状态推进在回调事务内同步完成【代码推导】。
 - **P2（重复容忍）**：通知重复发送不产生资金后果，仅体验问题【代码推导】。
-- **P3（状态正确性）**：即使事件丢失，订单本身仍保持正确的 PAID 状态（状态推进在回调事务内已完成）；但通知无法通过该条**未成功发送**的消息自动恢复，也不存在 DLQ 重放路径（消息从未到达 broker）。人工补发能力与具体操作流程尚需核实，不应宣称已有完善的补发机制【代码推导】。
+- **P3（状态正确性）**：订单状态、库存落账和 Outbox 待发记录同事务提交；消息最终投递仍依赖数据库与 Job 可用。通知消费者异常被吞时不会触发 Broker 重试，独立通知补偿不在本阶段范围内【代码推导】。
 - 任一前提被未来改动破坏（履约下沉消费端），本结论即刻失效——面试中必须主动声明此前提，这正是区分"背答案"与"懂边界"的地方。
 
-**幂等键与消息确认之间的三个崩溃窗口（"恰好一次"的严谨替代表述）**：
+**消费租约与消息确认之间的故障窗口（"恰好一次"的严谨替代表述）**：
 
-SETNX 幂等键提供的是 **24h 窗口内的重复投递抑制**，不是严格 exactly-once。以下三个窗口期间进程崩溃，行为不同：
+Redis 租约降低并发重复处理风险，但不是严格 exactly-once。主要故障窗口：
 
-- **W1（SETNX 成功 → 业务完成前宕机）**：幂等键残留 `PROCESSING`（release 只在 catch 路径，无 finally/看门狗补偿）→ 24h 内的重投/人工重放被 SETNX 跳过 → **该条消息漏处理**（当前后果=通知丢失）。U-3（消费记录表与业务同事务）针对此窗口。
-- **W2（业务完成 → ACK 前宕机）**：broker 重投 → SETNX 拦截 → 正常 return → ACK。期望行为，24h 内有效。
-- **W3（幂等键 24h 过期后的迟到重投）**：SETNX 成功 → 业务重复执行 → 通知重复发送。窗口外无保护；当前职责边界下后果限于体验。
+- **处理期间宕机**：PROCESSING 租约最多 120 秒后可由其他消费者重新领取；如微信通知在宕机前已成功，重试仍可能重复发送。
+- **ACK 前宕机**：同一 eventId 重投后，DONE 在 24h 保留期内拦截再次执行；超过保留期则不保证去重。
+- **Redis 数据丢失**：租约及 DONE 标记可能丢失，后续重投或扫描可能再次执行；需接受通知重复窗口，不能声称 Redis fencing 跨存储故障。
 
 ---
 
@@ -353,8 +353,8 @@ SETNX 幂等键提供的是 **24h 窗口内的重复投递抑制**，不是严�
 **C. 场景分析**（面试官/答辩老师的追问形式）：
 1. "支付宝重复通知多次，你的系统会发生什么？" → 四层防御逐层应答（重试次数是平台协议参数，以官方文档为准，不背数字）
 2. "订单关单的那一秒用户付了钱怎么办？" → 三道防线
-3. "消息发出时丢了怎么办？" → 现状缺口 + 前提 P1-P3 + U-1/U-2 演进（❌ 不得声称已实现）
-4. "消费成功但 ACK 失败呢？" → 24h 窗口抑制 + W1/W2/W3 三窗口，明确说"不是严格 exactly-once"
+3. "消息发出时丢了怎么办？" → Outbox 与支付事务原子提交、发送失败退避重试；说明 Broker 确认后 DONE 回写失败可能重复投递
+4. "消费成功但 ACK 失败呢？" → eventId/DONE 在保留期内抑制重放；说明 Redis 数据丢失和通知副作用仍可能重复，明确说"不是 exactly-once"
 5. "为什么用 Redis 扣库存而不是数据库？" → 性能 + 原子性 + 最终一致性模型
 6. "微信登录为什么要轮询而不是长连接？" → 实现成本/容错 vs SSE 升级路径
 7. "Guava 和 MQ 什么关系？" → 没有关系：Guava Cache 是初始版本的冗余 Bean（无消费方），已随 P1-5 移除；登录态缓存由 Redis 承担；MQ 解决的是异步解耦与延时调度（Git 史实，见附录 B）
@@ -420,7 +420,7 @@ SETNX 幂等键提供的是 **24h 窗口内的重复投递抑制**，不是严�
 - **阅读**：MQ 教材"前置知识"（broker/topic/consumer group/at-least-once/重试/DLQ/延时级别，约 50min）；module-order-pay §五/§六；源码 `RocketMqOrderEventPublisher`（L25-41）、`OrderPaymentGatewayImpl.sendDelayCloseMessage`（L35-47）、`OrderPaidRocketListener`（L42-67）、`OrderTimeoutCloseRocketListener`、`DlqAlertListeners`（L21-50）、`IdempotentGatewayImpl`（L45-61）。
 - **核心问题**：发送成功为什么不等于消费成功？消费者为什么要自己幂等而不是依赖 broker？重试 5 次之后谁发现这条消息？
 - **动手验证**：停掉 MySQL（或 Redis），通过 RocketMQ 控制台向 `order_paid` 发一条测试消息，观察消费重试 → 进入 `%DLQ%s-pay-mall-order-paid-consumer` → `DlqAlertListeners` 打 ERROR 日志（broker 重试间隔以本地 docker 配置为准，**物理间隔待验证 C-5**）。
-- **闭卷任务**：画 Topic 矩阵（topic/生产者/消费者/消费组/maxReconsumeTimes/死信去向），口述一条消息从出生到 DLQ 的一生 + 四场景速查表逐格讲解 + W1/W2/W3 三窗口。
+- **闭卷任务**：画 Topic 矩阵（topic/生产者/消费者/消费组/maxReconsumeTimes/死信去向），口述一条消息从出生到 DLQ 的一生 + 四场景速查表逐格讲解 + PROCESSING 租约恢复、DONE 保留及 Redis 丢失边界。
 - **完成标准**：能回答 §八四场景表每格的"结果/兜底/缺口"；能解释"消费幂等键为什么成功不释放、异常要释放"；broker 相关未实测参数能主动说"待验证"。
 
 ### Day 6 — 超时关单、补偿 Job 与一致性收口
@@ -468,7 +468,7 @@ AliPayController.payNotify (L43-56)
               canPay 守卫 → 条件 UPDATE order_main INIT→PAID（影响行数 0 即返回 false）→ pay_order→PAID → 同步扣 MySQL 库存
       ⑦ 仅 transitioned=true 时 → orderEventPublisher.publishPaySuccess (L386-391，【事务外】，失败仅 warn)
   → RocketMqOrderEventPublisher.publishPaySuccess (L25-41)：syncSend 3000ms；catch-all 仅日志 (L37-40)
-  → OrderPaidRocketListener.onMessage (L42-67)：SETNX 幂等 → orderApplicationService.paySuccess (L56)
+  → OrderPaidRocketListener.onMessage：委托 OrderPaidMessageApplicationService；按 eventId 领取租约并在当前 owner 下完成后写 DONE
       → 状态机 paySuccess：订单已 PAID，canPay()=false (L45-48) → 返回 false，无任何写操作（空转确认）
       → sendPaySuccessNotification (L59)：查 openid → 微信模板消息；内部异常全部吞掉 (L425-427)
 

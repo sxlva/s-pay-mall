@@ -2,17 +2,20 @@ package cn.fcr.infrastructure.mall.product.gateway;
 
 import cn.fcr.domain.mall.product.adapter.repository.IProductRepository;
 import cn.fcr.domain.mall.product.gateway.IStockGateway;
+import cn.fcr.domain.mall.product.model.valobj.StockCacheStatus;
+import cn.fcr.domain.mall.product.model.valobj.StockRestoreResult;
 import cn.fcr.types.exception.AppException;
 import lombok.extern.slf4j.Slf4j;
-import org.redisson.api.RAtomicLong;
+import org.redisson.api.RScript;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.Resource;
 import java.util.List;
 
 /**
- * 库存网关实现（Redisson RAtomicLong原子操作）
+ * 库存网关实现，使用 Redis Lua 原子校验缓存状态并读写库存。
  *
  * @author 傅崇睿
  */
@@ -26,141 +29,259 @@ public class StockGatewayImpl implements IStockGateway {
     @Resource
     private IProductRepository productRepository;
 
-    /**
-     * 库存 Key 前缀 - 统一规范
-     */
     private static final String STOCK_KEY_PREFIX = "mall:product:stock:";
+    private static final String CACHE_STATUS_KEY = "mall:stock:cache:state";
+    private static final String RESTORE_DONE_KEY_PREFIX = "mall:stock:restore:done:";
+    private static final String RESTORE_OWNER_KEY_PREFIX = "mall:stock:restore:owner:";
+
+    private static final String DEDUCT_SCRIPT =
+            "local state = redis.call('GET', KEYS[1]) " +
+            "if state ~= 'READY' then if not state then redis.call('SET', KEYS[1], 'DEGRADED') end return -2 end " +
+            "if redis.call('EXISTS', KEYS[2]) == 0 then " +
+            "redis.call('SET', KEYS[1], 'DEGRADED'); return -3 end " +
+            "local remaining = redis.call('DECRBY', KEYS[2], ARGV[1]) " +
+            "if remaining < 0 then redis.call('INCRBY', KEYS[2], ARGV[1]); return -1 end " +
+            "return remaining";
+
+    private static final String GET_STOCK_SCRIPT =
+            "local state = redis.call('GET', KEYS[1]) " +
+            "if state ~= 'READY' then if not state then redis.call('SET', KEYS[1], 'DEGRADED') end return -2 end " +
+            "if redis.call('EXISTS', KEYS[2]) == 0 then " +
+            "redis.call('SET', KEYS[1], 'DEGRADED'); return -3 end " +
+            "return tonumber(redis.call('GET', KEYS[2])) or -3";
+
+    private static final String RESTORE_SCRIPT =
+            "local state = redis.call('GET', KEYS[1]) " +
+            "if state ~= 'READY' then if not state then redis.call('SET', KEYS[1], 'DEGRADED') end return -2 end " +
+            "if redis.call('EXISTS', KEYS[2]) == 0 then " +
+            "redis.call('SET', KEYS[1], 'DEGRADED'); return -3 end " +
+            "return redis.call('INCRBY', KEYS[2], ARGV[1])";
+
+    private static final String SET_EXISTING_STOCK_SCRIPT =
+            "local state = redis.call('GET', KEYS[1]) " +
+            "if state ~= 'READY' then if not state then redis.call('SET', KEYS[1], 'DEGRADED') end return -2 end " +
+            "if redis.call('EXISTS', KEYS[2]) == 0 then " +
+            "redis.call('SET', KEYS[1], 'DEGRADED'); return -3 end " +
+            "redis.call('SET', KEYS[2], ARGV[1]); return 1";
+
+    private static final String INITIALIZE_STOCK_SCRIPT =
+            "if redis.call('GET', KEYS[1]) == 'READY' then return -2 end " +
+            "redis.call('SET', KEYS[2], ARGV[1]); return 1";
+
+    private static final String ADD_NEW_PRODUCT_STOCK_SCRIPT =
+            "local state = redis.call('GET', KEYS[1]) " +
+            "if state ~= 'READY' then if not state then redis.call('SET', KEYS[1], 'DEGRADED') end return -2 end " +
+            "if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end " +
+            "redis.call('SET', KEYS[2], ARGV[1]); return 1";
+
+    private static final String ACQUIRE_RESTORE_TASK_SCRIPT =
+            "if redis.call('EXISTS', KEYS[3]) == 1 then return 2 end " +
+            "local state = redis.call('GET', KEYS[1]) " +
+            "if state ~= 'READY' then if not state then redis.call('SET', KEYS[1], 'DEGRADED') end return -2 end " +
+            "if redis.call('EXISTS', KEYS[2]) == 0 then " +
+            "redis.call('SET', KEYS[1], 'DEGRADED'); return -3 end " +
+            "local owner = redis.call('GET', KEYS[4]) " +
+            "if owner and owner ~= ARGV[1] then return 0 end " +
+            "redis.call('SET', KEYS[4], ARGV[1], 'PX', ARGV[2]); return 1";
+
+    private static final String APPLY_RESTORE_TASK_SCRIPT =
+            "if redis.call('EXISTS', KEYS[3]) == 1 then return 2 end " +
+            "local state = redis.call('GET', KEYS[1]) " +
+            "if state ~= 'READY' then if not state then redis.call('SET', KEYS[1], 'DEGRADED') end return -2 end " +
+            "if redis.call('EXISTS', KEYS[2]) == 0 then " +
+            "redis.call('SET', KEYS[1], 'DEGRADED'); return -3 end " +
+            "if redis.call('GET', KEYS[4]) ~= ARGV[1] or redis.call('PTTL', KEYS[4]) <= 0 then return -4 end " +
+            "redis.call('INCRBY', KEYS[2], ARGV[2]) " +
+            "redis.call('SET', KEYS[3], '1') " +
+            "redis.call('DEL', KEYS[4]) " +
+            "return 1";
+
+    private static final String RELEASE_RESTORE_TASK_SCRIPT =
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end " +
+            "return 0";
+
+    private static final String REMOVE_DONE_MARKER_SCRIPT =
+            "if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end " +
+            "return redis.call('DEL', KEYS[1])";
 
     @Override
     public long deductStock(Long productId, Integer quantity) {
-        String stockKey = STOCK_KEY_PREFIX + productId;
-        RAtomicLong stockCounter = redissonClient.getAtomicLong(stockKey);
-
-        // 【DDD】预检查已上移至 Domain 层（MallOrderServiceImpl），
-        // 本方法仅保留原子操作和竞态补偿，不再做前置读判断。
-        // 直接执行原子递减操作
-        long remainingStock = stockCounter.addAndGet(-quantity);
-
-        // 竞态补偿：多个并发请求同时扣减时，若结果库存为负则回滚
-        if (remainingStock < 0) {
-            // 库存不足，恢复库存并抛出异常（兜底保护）
-            stockCounter.addAndGet(quantity);
+        Long result = eval(DEDUCT_SCRIPT, List.of(CACHE_STATUS_KEY, stockKey(productId)), quantity);
+        if (result == -1L) {
             throw new AppException("STOCK_INSUFFICIENT", "商品库存不足，无法下单");
         }
-
-        log.info("【库存扣减成功】productId={}, 扣减后库存={}", productId, remainingStock);
-        return remainingStock;
+        if (result < 0) {
+            throw cacheUnavailable(productId);
+        }
+        log.info("【库存扣减成功】productId={}, 扣减后库存={}", productId, result);
+        return result;
     }
 
     @Override
     public long restoreStock(Long productId, Integer quantity) {
-        String stockKey = STOCK_KEY_PREFIX + productId;
-        RAtomicLong stockCounter = redissonClient.getAtomicLong(stockKey);
-
-        // 执行原子递增操作
-        long newStock = stockCounter.addAndGet(quantity);
-        log.info("【库存恢复成功】productId={}, 恢复数量={}, 新库存={}", productId, quantity, newStock);
-        return newStock;
+        Long result = eval(RESTORE_SCRIPT, List.of(CACHE_STATUS_KEY, stockKey(productId)), quantity);
+        if (result < 0) {
+            throw cacheUnavailable(productId);
+        }
+        log.info("【库存恢复成功】productId={}, 恢复数量={}, 新库存={}", productId, quantity, result);
+        return result;
     }
 
     @Override
     public long getStock(Long productId) {
-        String stockKey = STOCK_KEY_PREFIX + productId;
-        RAtomicLong stockCounter = redissonClient.getAtomicLong(stockKey);
-        return stockCounter.get();
+        Long result = eval(GET_STOCK_SCRIPT, List.of(CACHE_STATUS_KEY, stockKey(productId)));
+        if (result < 0) {
+            throw cacheUnavailable(productId);
+        }
+        return result;
     }
 
     @Override
-    public long syncStockFromDB(Long productId) {
-        // 从数据库查询库存
+    public long syncAdminStockUpdate(Long productId) {
         Integer stockFromDB = productRepository.queryStockByProductId(productId);
         if (stockFromDB == null) {
             log.warn("【库存同步】productId={}, 商品不存在或已下架，跳过同步", productId);
             return 0;
         }
-
-        // 设置到 Redis
-        String stockKey = STOCK_KEY_PREFIX + productId;
-        RAtomicLong stockCounter = redissonClient.getAtomicLong(stockKey);
-        stockCounter.set(stockFromDB);
-
+        long result = setStock(productId, stockFromDB);
         log.info("【库存同步成功】productId={}, DB库存={}, Redis库存已同步", productId, stockFromDB);
-        return stockFromDB;
-    }
-
-    @Override
-    public int batchSyncStock(List<Long> productIds) {
-        if (productIds == null || productIds.isEmpty()) {
-            log.warn("【批量库存同步】商品ID列表为空，跳过同步");
-            return 0;
-        }
-
-        int successCount = 0;
-        for (Long productId : productIds) {
-            try {
-                long syncedStock = syncStockFromDB(productId);
-                if (syncedStock >= 0) {
-                    successCount++;
-                }
-            } catch (Exception e) {
-                log.error("【批量库存同步异常】productId={}, 同步失败", productId, e);
-                // 单个失败不影响整体，继续处理其他商品
-            }
-        }
-
-        log.info("【批量库存同步完成】总数={}, 成功={}, 失败={}",
-                productIds.size(), successCount, productIds.size() - successCount);
-        return successCount;
+        return result;
     }
 
     @Override
     public long setStock(Long productId, Integer stock) {
-        String stockKey = STOCK_KEY_PREFIX + productId;
-        RAtomicLong stockCounter = redissonClient.getAtomicLong(stockKey);
-        stockCounter.set(stock);
-
+        Long result = eval(SET_EXISTING_STOCK_SCRIPT,
+                List.of(CACHE_STATUS_KEY, stockKey(productId)), stock);
+        if (result < 0) {
+            throw cacheUnavailable(productId);
+        }
         log.info("【库存设置成功】productId={}, 新库存={}", productId, stock);
         return stock;
     }
 
     @Override
     public boolean syncDBStockDeduct(Long productId, Integer quantity) {
-        try {
-            // 使用乐观锁扣减：只有库存充足时才扣减
-            int affectedRows = productRepository.decreaseStock(productId, quantity);
+        int affectedRows = productRepository.decreaseStock(productId, quantity);
+        if (affectedRows == 1) {
+            log.info("【DB库存扣减成功】productId={}, quantity={}", productId, quantity);
+            return true;
+        }
+        Integer currentStock = productRepository.queryStockByProductId(productId);
+        log.warn("【DB库存扣减失败】productId={}, quantity={}, affectedRows={}, 当前库存={}或商品不存在",
+                productId, quantity, affectedRows, currentStock);
+        return false;
+    }
 
-            if (affectedRows > 0) {
-                log.info("【DB库存扣减成功】productId={}, quantity={}", productId, quantity);
-                return true;
-            } else {
-                // affectedRows = 0 表示库存不足或商品不存在
-                Integer currentStock = productRepository.queryStockByProductId(productId);
-                log.warn("【DB库存扣减失败】productId={}, quantity={}, 当前库存={}或商品不存在",
-                        productId, quantity, currentStock);
-                return false;
-            }
-        } catch (Exception e) {
-            log.error("【DB库存扣减异常】productId={}, quantity={}", productId, quantity, e);
-            return false;
+    @Override
+    public StockCacheStatus getCacheStatus() {
+        String status = redissonClient.<String>getBucket(CACHE_STATUS_KEY, StringCodec.INSTANCE).get();
+        if (status == null) {
+            return null;
+        }
+        try {
+            return StockCacheStatus.valueOf(status);
+        } catch (IllegalArgumentException e) {
+            log.error("Redis 库存缓存状态哨兵非法，按 DEGRADED 处理: status={}", status);
+            return StockCacheStatus.DEGRADED;
         }
     }
 
     @Override
-    public boolean syncDBStockRestore(Long productId, Integer quantity) {
-        try {
-            int affectedRows = productRepository.increaseStock(productId, quantity);
+    public boolean hasCacheStatusKey() {
+        return redissonClient.getBucket(CACHE_STATUS_KEY, StringCodec.INSTANCE).isExists();
+    }
 
-            if (affectedRows > 0) {
-                log.info("【DB库存恢复成功】productId={}, quantity={}", productId, quantity);
-                return true;
-            } else {
-                log.warn("【DB库存恢复失败】productId={}, quantity={}, 商品可能不存在",
-                        productId, quantity);
-                return false;
-            }
-        } catch (Exception e) {
-            log.error("【DB库存恢复异常】productId={}, quantity={}", productId, quantity, e);
-            return false;
+    @Override
+    public void setCacheStatus(StockCacheStatus status) {
+        redissonClient.getBucket(CACHE_STATUS_KEY, StringCodec.INSTANCE).set(status.name());
+    }
+
+    @Override
+    public boolean hasStockKey(Long productId) {
+        return redissonClient.getBucket(stockKey(productId), StringCodec.INSTANCE).isExists();
+    }
+
+    @Override
+    public void initializeStockCache(Long productId, Integer stock) {
+        Long result = eval(INITIALIZE_STOCK_SCRIPT,
+                List.of(CACHE_STATUS_KEY, stockKey(productId)), stock);
+        if (result != 1L) {
+            throw cacheUnavailable(productId);
         }
+    }
+
+    @Override
+    public void addNewProductStock(Long productId, Integer stock) {
+        Long result = eval(ADD_NEW_PRODUCT_STOCK_SCRIPT,
+                List.of(CACHE_STATUS_KEY, stockKey(productId)), stock);
+        if (result < 0) {
+            throw cacheUnavailable(productId);
+        }
+    }
+
+    @Override
+    public StockRestoreResult acquireStockRestoreTask(String taskId, Long productId,
+                                                       String ownerToken, int leaseSeconds) {
+        Long result = eval(ACQUIRE_RESTORE_TASK_SCRIPT,
+                List.of(CACHE_STATUS_KEY, stockKey(productId), restoreDoneKey(taskId), restoreOwnerKey(taskId)),
+                ownerToken, leaseSeconds * 1000L);
+        if (result == 2L) {
+            return StockRestoreResult.ALREADY_DONE;
+        }
+        if (result == 1L) {
+            return StockRestoreResult.ACQUIRED;
+        }
+        if (result == 0L) {
+            return StockRestoreResult.INVALID_OWNER;
+        }
+        return StockRestoreResult.CACHE_DEGRADED;
+    }
+
+    @Override
+    public StockRestoreResult restoreStockForTask(String taskId, Long productId,
+                                                   Integer quantity, String ownerToken) {
+        Long result = eval(APPLY_RESTORE_TASK_SCRIPT,
+                List.of(CACHE_STATUS_KEY, stockKey(productId), restoreDoneKey(taskId), restoreOwnerKey(taskId)),
+                ownerToken, quantity);
+        if (result == 2L || result == 1L) {
+            return result == 2L ? StockRestoreResult.ALREADY_DONE : StockRestoreResult.RESTORED;
+        }
+        if (result == -4L) {
+            return StockRestoreResult.INVALID_OWNER;
+        }
+        return StockRestoreResult.CACHE_DEGRADED;
+    }
+
+    @Override
+    public void releaseStockRestoreTask(String taskId, String ownerToken) {
+        eval(RELEASE_RESTORE_TASK_SCRIPT, List.of(restoreOwnerKey(taskId)), ownerToken);
+    }
+
+    @Override
+    public void removeStockRestoreDoneMarker(String taskId) {
+        eval(REMOVE_DONE_MARKER_SCRIPT,
+                List.of(restoreDoneKey(taskId), restoreOwnerKey(taskId)));
+    }
+
+    private Long eval(String script, List<Object> keys, Object... args) {
+        return redissonClient.getScript(StringCodec.INSTANCE)
+                .eval(RScript.Mode.READ_WRITE, script, RScript.ReturnType.INTEGER, keys, args);
+    }
+
+    private String stockKey(Long productId) {
+        return STOCK_KEY_PREFIX + productId;
+    }
+
+    private String restoreDoneKey(String taskId) {
+        return RESTORE_DONE_KEY_PREFIX + taskId;
+    }
+
+    private String restoreOwnerKey(String taskId) {
+        return RESTORE_OWNER_KEY_PREFIX + taskId;
+    }
+
+    private AppException cacheUnavailable(Long productId) {
+        return new AppException("STOCK_CACHE_UNAVAILABLE",
+                "Redis 库存缓存不可用或已降级，拒绝继续执行库存操作: productId=" + productId);
     }
 }

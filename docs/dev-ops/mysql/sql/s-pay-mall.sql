@@ -12,6 +12,9 @@ USE `s-pay-mall`;
 DROP TABLE IF EXISTS `role_permission`;
 DROP TABLE IF EXISTS `user_role`;
 DROP TABLE IF EXISTS `permission`;
+DROP TABLE IF EXISTS `order_event_outbox`;
+DROP TABLE IF EXISTS `stock_restore_task`;
+DROP TABLE IF EXISTS `stock_cache_state`;
 DROP TABLE IF EXISTS `order_item`;
 DROP TABLE IF EXISTS `order_main`;
 DROP TABLE IF EXISTS `cart_item`;
@@ -40,7 +43,8 @@ CREATE TABLE `pay_order`
 `update_time`  datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
 PRIMARY KEY (`id`),
 UNIQUE KEY `uq_order_id` (`order_id`),
-KEY `idx_user_id_product_id` (`user_id`, `product_id`)
+KEY `idx_user_id_product_id` (`user_id`, `product_id`),
+KEY `idx_status_create_time` (`status`, `create_time`) COMMENT '补单/兜底关单扫描：status 等值 + create_time 范围'
 ) ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4;
 
 -- ==================== mall_user 表 ====================
@@ -204,6 +208,58 @@ PRIMARY KEY (`id`),
 KEY `idx_item_order` (`order_id`),
 CONSTRAINT `fk_order_item_order` FOREIGN KEY (`order_id`) REFERENCES `order_main` (`id`),
 CONSTRAINT `fk_order_item_product` FOREIGN KEY (`product_id`) REFERENCES `product` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ==================== 库存恢复任务与缓存状态 ====================
+-- 全新安装从 UNINITIALIZED 启动；仅在确认数据库没有订单且 Redis 可安全初始化时预热。
+CREATE TABLE `stock_restore_task` (
+ `task_id` char(36) NOT NULL COMMENT '库存恢复任务 UUID',
+ `order_no` varchar(32) NOT NULL COMMENT '关联订单号',
+ `order_item_id` bigint unsigned NOT NULL COMMENT '订单项 ID；唯一约束防止重复创建',
+ `product_id` bigint unsigned NOT NULL COMMENT '待恢复商品 ID',
+ `quantity` int NOT NULL COMMENT '待恢复数量',
+ `status` varchar(16) NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING、PROCESSING、DONE',
+ `retry_count` int NOT NULL DEFAULT 0 COMMENT '已重试次数',
+ `next_retry_time` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '下次可领取时间',
+ `owner_token` varchar(64) DEFAULT NULL COMMENT '当前处理者随机令牌',
+ `lease_expire_time` datetime(3) DEFAULT NULL COMMENT '处理租约截止时间',
+ `last_error` varchar(1000) DEFAULT NULL COMMENT '最近一次处理错误',
+ `created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+ `updated_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+ PRIMARY KEY (`task_id`),
+ UNIQUE KEY `uq_stock_restore_order_item` (`order_item_id`),
+ KEY `idx_stock_restore_due` (`status`,`next_retry_time`,`lease_expire_time`),
+ KEY `idx_stock_restore_order` (`order_no`,`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE `stock_cache_state` (
+ `id` tinyint NOT NULL COMMENT '固定为 1 的单例记录',
+ `status` varchar(16) NOT NULL COMMENT 'UNINITIALIZED、READY、DEGRADED',
+ `updated_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+ PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT INTO `stock_cache_state` (`id`, `status`) VALUES (1, 'UNINITIALIZED');
+
+-- ==================== 支付成功事件 Outbox ====================
+-- 全新安装：支付状态流转与 Outbox 事件在同一事务提交，后台任务负责投递。
+CREATE TABLE `order_event_outbox` (
+ `event_id` char(36) NOT NULL COMMENT '事件唯一 ID；重投时保持不变',
+ `event_type` varchar(64) NOT NULL COMMENT '领域事件类型',
+ `topic` varchar(128) NOT NULL COMMENT 'RocketMQ Topic',
+ `aggregate_id` varchar(64) NOT NULL COMMENT '订单号',
+ `payload` text NOT NULL COMMENT '持久化的消息体 JSON',
+ `status` varchar(16) NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING、PROCESSING、DONE',
+ `retry_count` int NOT NULL DEFAULT 0 COMMENT '投递失败重试次数',
+ `next_retry_time` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '下次可领取时间',
+ `owner_token` varchar(64) DEFAULT NULL COMMENT '当前投递者随机令牌',
+ `lease_expire_time` datetime(3) DEFAULT NULL COMMENT '投递租约截止时间',
+ `last_error` varchar(1000) DEFAULT NULL COMMENT '最近一次投递错误',
+ `created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+ `updated_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+ PRIMARY KEY (`event_id`),
+ UNIQUE KEY `uq_order_event_aggregate` (`event_type`,`aggregate_id`),
+ KEY `idx_order_event_due` (`status`,`next_retry_time`,`lease_expire_time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ==================== 初始化数据 ====================

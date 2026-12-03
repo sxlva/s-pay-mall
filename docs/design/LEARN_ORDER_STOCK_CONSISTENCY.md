@@ -233,7 +233,7 @@ Redis `addAndGet` 原子扣减，99 个请求把库存扣到负数 → 各自补
 
 ### 场景 4：关单消息重复投递（延时消息重试/Job 与延时消息并发）
 
-`OrderTimeoutCloseRocketListener` **没有消费幂等键**，重投完全依赖状态机：已 CANCELED 的订单再次走到 `cancel`，条件更新影响行数 0 → return false → 记"未执行"（`OrderApplicationService.java` L42-44）。**为什么这里可以没有 SETNX**：关单是幂等操作（关一次和关十次结果一样），且条件更新本身就是原子裁判。对比 `order_paid` 消费者需要 SETNX 的原因：那边连着"非幂等的副作用"（发微信通知），见教材三 §4.3。【代码推导】
+`OrderTimeoutCloseRocketListener` **没有消费幂等键**，重投完全依赖状态机：已 CANCELED 的订单再次走到 `cancel`，条件更新影响行数 0 → return false → 记"未执行"（`OrderApplicationService.java` L42-44）。**为什么这里可以没有幂等键**：关单是幂等操作（关一次和关十次结果一样），且条件更新本身就是原子裁判。`order_paid` 消费者则使用稳定 eventId 的 Redis PROCESSING 租约、owner fencing 和 DONE 标记，保护微信通知编排；这不是 exactly-once，外部通知与 DONE 写入仍有重复窗口，见 `LEARN_ROCKETMQ.md` §5。
 
 ### 场景 5：DB 库存扣减失败（syncDBStockDeduct 返回 false）
 

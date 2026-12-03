@@ -152,11 +152,6 @@ public class ProductRepository implements IProductRepository {
     }
 
     @Override
-    public int increaseStock(Long id, Integer quantity) {
-        return productDao.increaseStock(id, quantity);
-    }
-
-    @Override
     public List<Long> queryAllActiveProductIds() {
         return productDao.selectAllActiveProductIds();
     }

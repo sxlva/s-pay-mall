@@ -139,6 +139,16 @@ public class OrderRepositoryImpl implements IMallOrderQueryGateway {
         return orderMainDao.update(null, updateWrapper);
     }
 
+    @Override
+    public List<Long> findProductIdsByOrderStatus(String status) {
+        return orderItemDao.selectProductIdsByOrderStatus(status);
+    }
+
+    @Override
+    public boolean hasAnyOrders() {
+        return orderMainDao.existsAnyOrder();
+    }
+
     private OrderVO toOrderVO(OrderMain order) {
         OrderState state = OrderState.fromDbStatus(order.getStatus());
 

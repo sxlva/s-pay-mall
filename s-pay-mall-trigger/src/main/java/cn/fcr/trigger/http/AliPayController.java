@@ -51,8 +51,15 @@ public class AliPayController extends BaseController {
         log.info("支付回调，消息接收 trade_status:{}", request.getParameter("trade_status"));
 
         Map<String, String> params = extractParams(request);
-        boolean accepted = orderApplicationService.handleAlipayCallback(params, alipayPublicKey);
-        return accepted ? "success" : "false";
+        try {
+            boolean accepted = orderApplicationService.handleAlipayCallback(params, alipayPublicKey);
+            return accepted ? "success" : "false";
+        } catch (RuntimeException e) {
+            // 支付事务失败时必须返回非 success，支付宝才会按异步通知策略重试。
+            log.error("支付宝回调处理失败，返回 false 以触发重试，orderNo={}",
+                    params.get("out_trade_no"), e);
+            return "false";
+        }
     }
 
     /**
