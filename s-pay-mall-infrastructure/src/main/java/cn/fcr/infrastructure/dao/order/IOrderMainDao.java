@@ -36,4 +36,12 @@ public interface IOrderMainDao extends BaseMapper<OrderMain> {
      */
     @Select("SELECT COUNT(*) FROM order_main WHERE DATE(create_time) = #{date}")
     Integer countDailyOrders(@Param("date") String date);
+
+    /**
+     * 判断是否存在任意订单。
+     *
+     * @return 存在订单时为 true
+     */
+    @Select("SELECT COUNT(*) > 0 FROM order_main")
+    boolean existsAnyOrder();
 }

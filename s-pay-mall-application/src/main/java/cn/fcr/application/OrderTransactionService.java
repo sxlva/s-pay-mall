@@ -4,7 +4,10 @@ import cn.fcr.domain.mall.cart.model.valobj.CartItemVO;
 import cn.fcr.domain.mall.cart.service.IMallCartService;
 import cn.fcr.domain.order.gateway.IOrderPaymentGateway;
 import cn.fcr.domain.order.gateway.IMallOrderQueryGateway;
+import cn.fcr.domain.order.gateway.IOrderOutboxGateway;
+import cn.fcr.domain.order.adapter.event.PaySuccessMessageEvent;
 import cn.fcr.domain.order.model.entity.OrderEntity;
+import cn.fcr.domain.order.model.entity.OrderOutboxEventEntity;
 import cn.fcr.domain.order.model.valobj.OrderCreateVO;
 import cn.fcr.domain.order.service.IMallOrderService;
 import cn.fcr.domain.order.service.IOrderStateMachineService;
@@ -15,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 /**
  * 订单事务服务
@@ -33,19 +37,27 @@ class OrderTransactionService {
     private final IOrderPaymentGateway orderPaymentGateway;
     /** 商城订单查询网关（用于区分新旧链订单） */
     private final IMallOrderQueryGateway mallOrderQueryGateway;
-    /** 订单状态机服务（P1-2：取消事务仅做 DB 状态流转） */
+    /** 订单状态机服务 */
     private final IOrderStateMachineService orderStateMachineService;
+    /** 库存恢复任务应用服务（任务写入参与当前取消事务） */
+    private final StockRestoreApplicationService stockRestoreApplicationService;
+    /** 支付成功 Outbox 网关（事件写入参与当前支付事务） */
+    private final IOrderOutboxGateway orderOutboxGateway;
 
     public OrderTransactionService(IMallCartService mallCartService,
                                    IMallOrderService mallOrderService,
                                    IOrderPaymentGateway orderPaymentGateway,
                                    IMallOrderQueryGateway mallOrderQueryGateway,
-                                   IOrderStateMachineService orderStateMachineService) {
+                                   IOrderStateMachineService orderStateMachineService,
+                                   StockRestoreApplicationService stockRestoreApplicationService,
+                                   IOrderOutboxGateway orderOutboxGateway) {
         this.mallCartService = mallCartService;
         this.mallOrderService = mallOrderService;
         this.orderPaymentGateway = orderPaymentGateway;
         this.mallOrderQueryGateway = mallOrderQueryGateway;
         this.orderStateMachineService = orderStateMachineService;
+        this.stockRestoreApplicationService = stockRestoreApplicationService;
+        this.orderOutboxGateway = orderOutboxGateway;
     }
 
     /**
@@ -97,14 +109,32 @@ class OrderTransactionService {
      * order_main 不存在的订单记 warn 日志并忽略（legacy 旧链已整体下线，步骤 B）。</p>
      *
      * @param orderId 订单ID
+     * @param tradeNo 第三方交易号，可为空
      * @return 本次是否实际完成状态流转（false = 订单不存在或重复回调，调用方不应再发事件）
      */
     @Transactional(rollbackFor = Exception.class)
-    public boolean changeOrderPaySuccessInTransaction(String orderId) {
+    public boolean changeOrderPaySuccessInTransaction(String orderId, String tradeNo) {
         OrderEntity mallOrder = mallOrderQueryGateway.findByOrderNo(orderId);
         if (mallOrder != null) {
-            // 新链订单：状态机统一处理 order_main + pay_order + DB库存，天然幂等（重复回调返回 false）
-            return mallOrderService.paySuccess(orderId);
+            // 只有状态机真正完成流转时才写事件；任一写入失败会一并回滚支付事务。
+            boolean transitioned = mallOrderService.paySuccess(orderId);
+            if (transitioned) {
+                String eventId = UUID.randomUUID().toString();
+                PaySuccessMessageEvent.PaySuccessMessage message =
+                        PaySuccessMessageEvent.PaySuccessMessage.builder()
+                                .eventId(eventId)
+                                .tradeNo(tradeNo)
+                                .orderNo(orderId)
+                                .build();
+                orderOutboxGateway.createPaySuccessEvent(OrderOutboxEventEntity.builder()
+                        .eventId(eventId)
+                        .eventType("PAY_SUCCESS")
+                        .topic(PaySuccessMessageEvent.TOPIC)
+                        .aggregateId(orderId)
+                        .message(message)
+                        .build());
+            }
+            return transitioned;
         }
         // order_main 不存在：legacy 旧链已下线，记日志由人工巡检兜底，不回抛异常（支付宝回调仍返回 success）
         log.warn("支付成功回调：order_main 不存在，忽略状态更新: orderNo={}", orderId);
@@ -112,14 +142,18 @@ class OrderTransactionService {
     }
 
     /**
-     * 在事务内完成取消订单的 DB 状态流转（P1-2：仅 DB，库存恢复在事务外执行）
+     * 在事务内完成订单取消及库存恢复任务写入
      *
      * @param orderId 订单ID
      * @return 取消成功返回订单号，否则返回 null
      */
     @Transactional(rollbackFor = Exception.class)
     public String cancelOrderInTransaction(Long orderId) {
-        return mallOrderService.cancelOrder(orderId);
+        String orderNo = mallOrderService.cancelOrder(orderId);
+        if (orderNo != null) {
+            createStockRestoreTasks(orderNo);
+        }
+        return orderNo;
     }
 
     /**
@@ -130,6 +164,18 @@ class OrderTransactionService {
      */
     @Transactional(rollbackFor = Exception.class)
     public boolean cancelOrderInTransaction(String orderNo) {
-        return orderStateMachineService.cancel(orderNo);
+        boolean canceled = orderStateMachineService.cancel(orderNo);
+        if (canceled) {
+            createStockRestoreTasks(orderNo);
+        }
+        return canceled;
+    }
+
+    private void createStockRestoreTasks(String orderNo) {
+        OrderEntity canceledOrder = mallOrderQueryGateway.findByOrderNo(orderNo);
+        if (canceledOrder == null) {
+            throw new IllegalStateException("订单取消成功后无法读取订单项，回滚取消事务: orderNo=" + orderNo);
+        }
+        stockRestoreApplicationService.createTasks(canceledOrder);
     }
 }

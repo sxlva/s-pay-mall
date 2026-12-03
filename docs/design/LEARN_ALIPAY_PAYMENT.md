@@ -180,7 +180,7 @@ sequenceDiagram
     S-->>C: true → 回支付宝 "success"
 ```
 
-**一条竖线画在"事务提交"处**（Day 4 闭卷必考）：竖线左侧（状态判定/验签/金额校验/事务内状态机）要么全做要么全不做；竖线右侧（发事件）失败不影响左侧已提交的结果——这正是 STUDY_GUIDE §八场景 2 缺口的来源，也是 outbox（U-2）要补的位置。
+**一条竖线画在"事务提交"处**（Day 4 闭卷必考）：竖线左侧（状态判定/验签/金额校验/事务内状态机/Outbox 写入）要么全做要么全不做；竖线右侧由 Outbox Job 发送消息，短暂的 MQ 故障会保留记录并重试。Broker 已接收但 `DONE` 回写失败时可能重复投递，稳定 `event_id` 不变。
 
 ### 3.3 四层幂等防御总表（背诵骨架，理解每一层防谁）
 
@@ -189,7 +189,7 @@ sequenceDiagram
 | L1 | requestId SETNX 24h（PROCESSING/结果分态） | OrderApplicationService.createOrder L169-217 | 重复下单（网络重试/双击/刷新重发） | 同一购物车被下出两个订单 |
 | L2 | `order_main.order_no` 唯一索引 | DB 约束 | L1 失效时的最终兜底 | 并发双插成功 → 重复订单落库 |
 | L3 | 状态机条件更新（UPDATE ... WHERE status=INIT，影响 0 行即跳过） | OrderStateMachineServiceImpl.paySuccess L51-56 | 支付宝重复回调/并发回调 | 重复履约：重复扣 DB 库存、重复发事件 |
-| L4 | 事件仅在实际流转后发布（TD-6）+ 消费端 SETNX | changeOrderPaySuccess L380-384；OrderPaidRocketListener | 重复回调导致下游收到重复消息 | 下游重复消费（虽有消费幂等，但噪音与竞态增加） |
+| L4 | 事件仅在实际流转后写入 Outbox（TD-6）+ 消费端按稳定 eventId 使用 Redis 租约 | changeOrderPaySuccess；OrderTransactionService；OrderPaidMessageApplicationService | 重复回调导致下游收到重复消息 | 下游重复消费（租约可恢复处理并 fencing 旧 owner；Redis 丢失或外部通知与 DONE 非原子时仍可能重复） |
 
 注意 L1/L2 属于"下单"侧，L3/L4 属于"回调"侧——面试问"你们的幂等怎么做的"，先问清对方指哪一侧再分层作答，这个澄清动作本身加分。
 
@@ -242,7 +242,9 @@ sequenceDiagram
 1. L39-43：查订单，不存在 → false。
 2. L45-48：`order.canPay()` 状态守卫（INIT 才允许）→ 已 PAID 的重复回调在这里被拦。
 3. L51-56：**条件更新** `updateOrderStatusByOrderNo(orderNo, INIT.toDbStatus(), PAID.toDbStatus())`——UPDATE 带源状态条件，**影响行数 0 = 并发事务已流转，直接 return false**，后面的副作用（pay_order、DB 库存）全部跳过。这是"并发回调重复扣库存"（P0-9）的修复核心：**把"判断+更新"合成一条原子 SQL，消除 check-then-act 竞态**。
-4. L59-62：pay_order→PAID + `syncDBStockForPaySuccess`（遍历订单项做 DB 乐观锁扣减，`decreaseStock` 影响 0 行仅 warn 不回滚——Redis 预扣已成立，DB 失败属可告警的最终一致缺口）。
+4. 支付单→PAID + `syncDBStockForPaySuccess`（遍历全部订单项做 DB 乐观锁扣减）；支付单更新影响行数异常、库存条件更新影响 0 行或 DAO 抛异常时，均抛出运行时异常，使 `OrderTransactionService.changeOrderPaySuccessInTransaction()` 中的订单状态、支付单状态及已完成的商品库存更新一起回滚。
+
+回调 Controller 捕获事务异常并返回纯文本 `false`，支付宝不会收到错误的成功确认；非 `success` 会触发支付宝异步通知重试，但是否最终补偿成功仍取决于后续回调或 `NoPayNotifyOrderJob` 的支付宝查询和本地重试结果。Job 对每笔订单单独捕获异常，避免一笔失败中断本轮其他订单。
 
 状态机其余流转同理（`deliver` L100、`complete` L130、`cancel` L151，均条件更新 + 守卫），教材四再对比。
 
@@ -268,8 +270,8 @@ sequenceDiagram
 **场景 F：回调处理中途我们的事务失败**
 异常穿透（无 catch）→ `GlobalExceptionHandler` 返回 0001 JSON（HTTP 200）→ 支付宝收到非 success → 其侧重试（参数以官方文档为准，C-6）→ 下次重试重新走全流程（幂等保证安全）。**另有第二道兜底**：Job 每 30s 扫 `pay_order = WAIT_PAY 且创建超 5min`（`IOrderDao.queryNoPayNotifyOrder`，L63-64），主动查支付宝并补履约——即使支付宝的回调全部丢失也能收敛【代码推导】。
 
-**场景 G：事务成功但事件发送失败**
-即 STUDY_GUIDE §八场景 2：订单 PAID 正确，消息不存在，通知丢失，无自动补偿（补单 Job 只扫 WAIT_PAY，扫不到已 PAID 单）。**本教材只标边界，论证与演进（outbox/U-1）在教材四与 STUDY_GUIDE §八**。
+**场景 G：支付事务成功但 MQ 暂时不可用**
+支付事务同时提交订单/支付单/库存状态与 `order_event_outbox` 记录；若 Job 发送失败，记录保留并按退避重试。若 Broker 已收消息而 Outbox 未标 DONE，重投可能造成重复通知，消费者以当前幂等逻辑抑制重复处理。
 
 **场景 H：支付中途用户关了页面**
 无任何回调（WAIT_BUYER_PAY 不会推送给我们作为成功）→ 30min 延时消息关单（Day 6）→ 库存恢复。pay_order 保持 WAIT_PAY 直至关单，期间用户可从订单列表 continue-pay 重新唤起收银台【代码推导】。
@@ -316,9 +318,9 @@ E2E 场景 2 的核心断言：同一回调重放，独立 consumer group 收到
 
 ### 7.2 事件发布为什么在事务外（以及代价）
 
-- 理由：MQ 发送是网络调用（3000ms 超时，P1-4），放事务内会拉长事务持锁时间；且事务内发送时"消息可能先于提交被消费"，消费端读到未提交状态。
-- 代价：提交与发送之间出现崩溃窗口 → 消息丢失（场景 G）。根治需要 outbox（事务内写消息表，Job 异步投递，U-2 未实现）；当前靠"缺口影响仅限通知"（P1-P3 前提）成立。
-- 面试表述：先说"提交后发送"，被追问"丢了怎么办"就答场景 G + U-2，**不要假装有 outbox**。
+- 理由：MQ 发送是网络调用（3000ms 超时，P1-4），放事务内会拉长事务持锁时间；且事务内发送时“消息可能先于提交被消费”，消费端读到未提交状态。
+- 当前做法：事务内写 Outbox，事务外 Job 领取并发送；提交与待发送事件原子一致，发送失败按退避重试。Broker 确认与 Outbox 标记之间仍可能重复投递，因此语义是 at-least-once，不是 exactly-once。
+- 面试表述：说明 Outbox 消除了“事务提交后、发送前”的永久丢失窗口，但消费者仍需幂等，并接受发送确认后状态回写失败产生的重复投递。
 
 ### 7.3 金额校验放在验签之后、事务之前
 
@@ -370,7 +372,7 @@ A：外层查询决定"走新链还是 legacy 分流"（legacy 已下线，查�
 ### 8.3 答辩口径提醒
 
 - 被问"履约是不是 MQ 做的"：**状态推进在回调事务内同步完成，MQ 承载的是支付成功后的异步通知处理**（STUDY_GUIDE 附录 A-4 口径，高危点）。
-- 被问"消息会不会丢"：主动讲场景 G 缺口 + U-2 outbox 演进，不遮掩。
+- 被问"消息会不会丢"：讲清 Outbox 对数据库提交与待发记录的原子保护、至少一次投递和潜在重复，不宣称 exactly-once。
 - 被问"你实现了什么支付"：按代码答"支付宝电脑网站支付（收银台 HTML 表单）"，文档中的"当面付"表述以代码为准更正。
 
 ---
@@ -388,7 +390,7 @@ A：外层查询决定"走新链还是 legacy 分流"（legacy 已下线，查�
 （答案：①OrderStateMachineServiceImpl.paySuccess L51-56；②OrderApplicationService.handleAlipayCallback L341-355；③changeOrderPaySuccess L380-384；④OrderTransactionService L71-72；⑤changeOrderPaySuccess L373-377。）
 
 **验收 D｜场景口述（20min）**
-抽签 4 个（必须含 A 重复回调、E 晚到支付、G 事务成功发送失败）：按"现象→代码依据→后果→缓解→遗留缺口"五步口述；G 必须正确转述 STUDY_GUIDE §八场景 2 的边界（只扫 WAIT_PAY 的 Job 扫不到它）。
+抽签 4 个（必须含 A 重复回调、E 晚到支付、G 支付事务成功但 MQ 暂时不可用）：按"现象→代码依据→后果→缓解→遗留缺口"五步口述；G 应说明 Outbox 退避重试与 Broker 接收后 DONE 回写失败产生的重复投递窗口。
 
 **验收 E｜事务边界快问快答（10min）**
 被问 6 个动作各自在事务内还是外：验签/金额校验/状态机推进/pay_order 更新/DB 库存扣减/发 order_paid 消息/发延时关单消息。全对才算过（答案：外/外/内/内/内/外/外）。

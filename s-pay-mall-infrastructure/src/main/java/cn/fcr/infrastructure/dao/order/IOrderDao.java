@@ -51,9 +51,10 @@ public interface IOrderDao {
      * 在收到支付成功回调时调用
      *
      * @param payOrderReq 包含 orderId 和 status 的订单对象
+     * @return 影响行数
      */
     @Update("update pay_order set status = #{status}, pay_time = now(), update_time = now() where order_id = #{orderId}")
-    void changeOrderPaySuccess(PayOrder payOrderReq);
+    int changeOrderPaySuccess(PayOrder payOrderReq);
 
     /**
      * 查询等待支付超过5分钟但未收到支付宝回调的订单（pay_order.status = WAIT_PAY），用于主动补单

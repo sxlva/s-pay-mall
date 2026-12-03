@@ -201,6 +201,7 @@ public class AlipayNotifyE2EIT {
                 orderItemDao.delete(itemWrapper);
                 orderMainDao.deleteById(orderMain.getId());
             }
+            jdbcTemplate.update("delete from order_event_outbox where aggregate_id = ?", orderNo);
             // IOrderDao 为纯注解 Mapper（非 BaseMapper），无 delete 方法，测试清理用 JdbcTemplate 物理删除
             jdbcTemplate.update("delete from pay_order where order_id = ?", orderNo);
         }
@@ -270,6 +271,51 @@ public class AlipayNotifyE2EIT {
         // ========== 断言 5：order_paid 事件已发布并被测试消费者收到 ==========
         assertTrue("应在超时时间内收到 order_paid 事件, orderNo=" + orderNo,
                 awaitEvent(orderNo, 15000));
+    }
+
+    /**
+     * 场景 1-补：多商品库存扣减中途失败时，支付状态和先前商品扣减必须全部回滚。
+     *
+     * @throws Exception 请求或断言失败
+     */
+    @Test
+    public void testPayNotify_stockFailureRollsBackPaymentTransaction() throws Exception {
+        int firstProductStock = 100;
+        Long firstProductId = createTestProduct(firstProductStock);
+        Long secondProductId = createTestProduct(1);
+        String orderNo = uniqueOrderNo("SR");
+        createNewChainOrder(orderNo, firstProductId, "M1E2E测试商品A", 1,
+                new BigDecimal("19.90"), "WAIT_PAY", "CREATED");
+
+        OrderMain orderMain = queryOrderMain(orderNo);
+        OrderItem secondItem = new OrderItem();
+        secondItem.setOrderId(orderMain.getId());
+        secondItem.setProductId(secondProductId);
+        secondItem.setProductName("M1E2E测试商品B");
+        secondItem.setPrice(new BigDecimal("9.95"));
+        secondItem.setQuantity(1);
+        secondItem.setCreateTime(LocalDateTime.now());
+        orderItemDao.insert(secondItem);
+
+        // 模拟 MySQL 库存被其他流程消耗：Redis 已预扣，但第二件商品的条件扣减将失败。
+        Product depletedProduct = productDao.selectById(secondProductId);
+        depletedProduct.setStock(0);
+        productDao.updateById(depletedProduct);
+        redissonClient.getAtomicLong(STOCK_KEY_PREFIX + firstProductId).set(firstProductStock - 1);
+        redissonClient.getAtomicLong(STOCK_KEY_PREFIX + secondProductId).set(0);
+
+        sendNotify(buildSignedNotifyParams(orderNo, "19.90"))
+                .andExpect(status().isOk())
+                .andExpect(content().string("false"));
+
+        assertEquals("库存失败后订单状态应回滚", "CREATED", queryOrderMain(orderNo).getStatus());
+        assertEquals("库存失败后支付单状态应回滚", "WAIT_PAY",
+                orderDao.queryByOrderNo(orderNo).getStatus());
+        assertEquals("前一件商品的库存扣减应随事务回滚", Integer.valueOf(firstProductStock),
+                productDao.selectById(firstProductId).getStock());
+        assertEquals("失败商品库存保持原值", Integer.valueOf(0),
+                productDao.selectById(secondProductId).getStock());
+        assertFalse("事务失败不得发布 order_paid 事件", awaitEvent(orderNo, 3000));
     }
 
     /**

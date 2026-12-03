@@ -32,17 +32,6 @@ public interface IProductDao extends BaseMapper<Product> {
     int decreaseStock(@Param("id") Long id, @Param("quantity") Integer quantity);
 
     /**
-     * 增加商品库存
-     * 用于订单取消或退货时恢复库存
-     *
-     * @param id 商品ID
-     * @param quantity 增加数量
-     * @return 影响行数
-     */
-    @Update("UPDATE product SET stock = stock + #{quantity}, update_time = NOW() WHERE id = #{id}")
-    int increaseStock(@Param("id") Long id, @Param("quantity") Integer quantity);
-
-    /**
      * 根据ID查询商品详情，附带分类名称
      * 使用 LEFT JOIN 关联 category 表获取分类信息
      *
@@ -88,13 +77,13 @@ public interface IProductDao extends BaseMapper<Product> {
     List<Long> selectAllActiveProductIds();
 
     /**
-     * 查询单个商品的库存数量
-     * 用于库存同步时从数据库获取最新库存
+     * 查询单个商品的库存数量（包含已下架商品）
+     * 用于管理员明确修改库存时读取数据库值
      *
      * @param productId 商品ID
-     * @return 库存数量，若商品不存在或已下架返回 null
+     * @return 库存数量，若商品不存在返回 null
      */
-    @Select("SELECT stock FROM product WHERE id = #{productId} AND status = 1")
+    @Select("SELECT stock FROM product WHERE id = #{productId}")
     Integer selectStockByProductId(@Param("productId") Long productId);
 
     /**

@@ -13,7 +13,7 @@
 1. 订单的创建、查询、状态流转
 2. 接入支付宝当面付完成支付
 3. 处理支付宝异步回调，RSA2 验签后更新订单状态
-4. 支付回调事务内同步完成订单/支付单状态推进与库存落账（MySQL 条件更新做并发裁判）；RocketMQ 承载支付成功后的异步通知编排（消费幂等确认 + 微信模板消息），库存同步不经 MQ
+4. 支付回调事务内同步完成订单/支付单状态推进、库存落账及 Outbox 写入（MySQL 条件更新做并发裁判）；RocketMQ 承载支付成功后的异步通知编排（eventId 租约幂等 + 微信模板消息），库存同步不经 MQ
 
 ---
 
@@ -72,7 +72,7 @@ sequenceDiagram
 |------|----------|----------|
 | **L1：应用层** | 下单幂等：requestId 为幂等键（Redis SETNX，key=`stock:event:order_create:{requestId}`，24h）；`PROCESSING` 与结果值（orderNo）分态——重发且已完成返回首次订单，处理中抛"请勿重复下单"；无 requestId 降级用户级短锁（10s）仅防双击 | `OrderApplicationService.createOrder()`（P0-4） |
 | **L2：数据层** | `order_main.order_no` 唯一索引（`uq_order_no`）兜底，重复落库直接约束拒绝 | `docs/dev-ops/mysql/sql/s-pay-mall.sql` |
-| **L3：状态机/MQ 层** | ① 支付履约 UPDATE 带源状态条件（影响行数 0 = 并发/重复回调，跳过全部副作用，防重复扣库存）② `order_paid` 消费幂等 SETNX（key=`stock:event:order_paid_notify:{orderNo}`，24h，消费失败释放并抛异常走重试） | `OrderStateMachineServiceImpl`（P0-9）/ `OrderPaidRocketListener`（P0-4） |
+| **L3：状态机/MQ 层** | ① 支付履约 UPDATE 带源状态条件（影响行数 0 = 并发/重复回调，跳过全部副作用，防重复扣库存）② `order_paid` 使用稳定 `eventId` 领取 `PROCESSING` 租约；完成、续期、释放均校验 owner token，异常释放后抛出交由 Broker 重试 | `OrderStateMachineServiceImpl`（P0-9）/ `OrderPaidMessageApplicationService` |
 
 ---
 
@@ -88,8 +88,11 @@ sequenceDiagram
     participant S as OrderApplicationService
     participant PS as PayOrderService
     participant TX as OrderTransactionService
+    participant OB as order_event_outbox
+    participant Job as OrderOutboxDispatchJob
     participant MQ as RocketMqOrderEventPublisher
     participant L as OrderPaidRocketListener
+    participant App as OrderPaidMessageApplicationService
 
     Ali->>C: POST /pay-api/v1/alipay/alipay_notify_url
     C->>C: extractParams(request)（仅协议适配，无业务判断）
@@ -108,20 +111,24 @@ sequenceDiagram
         Note over S: 【TD-5 金额一致性】回调 total_amount 与本地订单<br/>totalAmount BigDecimal.compareTo 比对，不一致/格式非法<br/>拒绝履约返回 false（支付宝重试，防错账）
         Note over S: 【B2 晚到支付守卫】订单已 CANCELED 仍收成功通知：<br/>error 日志标记人工核实（退款/补履约），<br/>不履约、不发布事件；仍回 success 终止支付宝重试
         S->>TX: changeOrderPaySuccessInTransaction(orderNo)
-        Note over TX: 状态机统一处理（天然幂等）：order_main → PAID<br/>pay_order → PAID + 同步扣减 MySQL 库存
+        Note over TX: 同一事务：order_main 条件更新 → pay_order 更新<br/>→ 同步扣减 MySQL 库存 → 插入稳定 eventId 的 Outbox 记录
         TX-->>S: boolean（本次是否实际完成状态流转）
         Note over S: 【TD-6】仅当实际流转时才发布事件：<br/>重复回调/订单不存在返回 false，跳过事件发布
-        S->>MQ: publishPaySuccess(tradeNo, orderNo)
-        MQ->>MQ: convertAndSend("order_paid", PaySuccessMessage)
+        Note over S,OB: 事务提交后 Controller 才返回 success；事务失败必须返回非 success
         C-->>Ali: "success"
 
+        Job->>OB: 每 5 秒领取到期的待发送记录
+        Job->>MQ: syncSend("order_paid", PaySuccessMessage)
+        Note over MQ: 仅 SEND_OK 判为成功；失败退避重试<br/>Broker 收到但 DONE 回写失败可能重复投递，eventId 不变
         MQ->>L: onMessage(PaySuccessMessage)
-        Note over L: P0-4 消费幂等守门：SETNX order_paid_notify:{orderNo}
-        L->>S: paySuccess(orderNo)
+        Note over App: 以 eventId 领取 PROCESSING 120s 租约<br/>每 30s 续租；owner token 校验；DONE 保留 24h
+        L->>App: handle(message)
+        App->>S: paySuccess(orderNo)
         Note over S: 状态推进已在回调事务内完成（TX 节点）；此处状态机<br/>条件更新影响行数 0 = 幂等确认（canPay 守卫空转），<br/>MQ 实际承担的异步工作为通知编排
-        L->>S: sendPaySuccessNotification(orderNo)
+        App->>S: sendPaySuccessNotification(orderNo)
         Note over S: P1-3 编排下沉：查订单 → 查 openid → 微信模板消息（best-effort）
-        L-->>MQ: ACK
+        Note over App: 仅当前 owner 可以写 DONE；处理失败释放租约并抛异常
+        L-->>MQ: ACK（Application 返回后）
     end
 ```
 
@@ -135,6 +142,8 @@ sequenceDiagram
 
 - 若返回非 `"success"`，支付宝将在 **24 小时内按策略重试**（间隔：4m / 10m / 10m / 1h / 2h / 6h / 15h，共 7 次）
 - 重试会产生重复通知 → 必须保证订单状态变更的**幂等性**（UPDATE 时附带状态条件）
+- 回调端点必须返回 HTTP 200 且响应体严格为 `success` 才表示已确认；事务异常由 Controller 转为纯文本 `false`，不能让全局 JSON 异常响应或异常吞掉伪装成成功。此处遵循[支付宝异步通知说明](https://opendocs.alipay.com/open/00dn7l)。
+- 非 `success` 只会请求支付宝重试，不代表补偿必然成功；本地补单 Job 仍需通过支付宝交易查询确认成功，并复用同一订单状态机。
 
 ---
 
@@ -161,7 +170,7 @@ stateDiagram-v2
 
 | 方法 | 行号 | 守卫条件 | 操作 |
 |------|------|----------|------|
-| `paySuccess()` | 36 | `order.canPay()` | 条件更新 order_main INIT→PAID（影响行数 0 = 并发/重复回调，跳过后续副作用）→ pay_order → PAID → 同步扣减 MySQL 库存 |
+| `paySuccess()` | 36 | `order.canPay()` | 条件更新 order_main INIT→PAID（DB 源状态 `CREATED`；影响行数 0 = 并发/重复回调，跳过后续副作用）→ pay_order → PAID → 同步扣减全部 MySQL 库存；支付单缺失、库存不足或 SQL 异常均抛异常回滚整个事务 |
 | `deliver()` | 100 | `order.canDeliver()` | 条件更新 order_main PAID→SHIPPED → pay_order → TRADE_DONE |
 | `complete()` | 130 | `order.canComplete()` | 条件更新 order_main SHIPPED→DONE |
 | `cancel()` | 151 | `order.canCancel()` | 条件更新 order_main INIT→CANCELED → 关闭 pay_order（仅 WAIT_PAY/PAYING）→ 库存恢复由调用方在**事务提交后**经 `restoreStockForCancel()` 执行（仅恢复 Redis——INIT 时尚未扣 MySQL 库存） |
@@ -175,18 +184,25 @@ stateDiagram-v2
 ```mermaid
 flowchart LR
     A["AliPayController.payNotify()"] -->|验签通过| B["OrderApplicationService<br/>.handleAlipayCallback()"]
-    B -->|事务外发送| C["RocketMqOrderEventPublisher<br/>convertAndSend('order_paid')"]
-    C --> D["order_paid Topic"]
-    D --> E["OrderPaidRocketListener.onMessage()<br/>（P0-4 消费幂等守门）"]
+    B -->|支付事务| C["订单/支付单/库存条件更新<br/>+ 写 order_event_outbox"]
+    C -->|同事务提交| O["MySQL Outbox"]
+    O -->|定时领取| J["OrderOutboxDispatchJob"]
+    J -->|同步发送并检查 SEND_OK| P["RocketMqOrderEventPublisher"]
+    P --> D["order_paid Topic"]
+    D --> E["OrderPaidRocketListener.onMessage()<br/>→ Application 租约幂等（eventId）"]
     E --> F["订单履约<br/>OrderApplicationService.paySuccess()<br/>→ 状态机（条件更新守卫）"]
     E --> G["支付成功通知编排<br/>OrderApplicationService.sendPaySuccessNotification()<br/>→ WeixinGatewayImpl 模板消息（P1-3）"]
 ```
+
+支付状态条件更新成功后，`OrderTransactionService` 在同一个事务插入 Outbox 记录；任一数据库操作失败都会一起回滚。Job 通过条件更新领取到期记录，发送成功且 RocketMQ 返回 `SEND_OK` 后才条件更新为 `DONE`；发送失败按退避写回 `PENDING`。进程可能在 Broker 接收后、Outbox 标记 `DONE` 前崩溃，因此语义是**至少一次**，消息重投沿用同一个 `event_id`。
+
+`order_event_outbox` 以 `event_id` 为主键，并对 `(event_type, aggregate_id)` 建唯一约束；任务包含 `owner_token` 和租约，防止多个实例同时发送同一条记录。成功记录保留不删除。存量数据库迁移前必须备份；迁移文件见 `docs/dev-ops/mysql/sql/2026-12-02-order-outbox-migration.sql`，升级顺序与运行检查见 [order-outbox-upgrade.md](../dev-ops/mysql/order-outbox-upgrade.md)。
 
 ### 5.2 Topic 矩阵
 
 | Topic | 发送方 | 消费者 | 消息类型 | 说明 |
 |-------|--------|--------|----------|------|
-| `order_paid` | `RocketMqOrderEventPublisher` | `OrderPaidRocketListener` | `PaySuccessMessage` | 支付成功异步通知编排（消费幂等确认 + 微信模板消息；状态推进已在回调事务内完成，不经 MQ） |
+| `order_paid` | `OrderOutboxDispatchJob` → `RocketMqOrderEventPublisher` | `OrderPaidRocketListener` → `OrderPaidMessageApplicationService` | `PaySuccessMessage`（含稳定 `eventId`） | 支付成功异步通知编排（Outbox 至少一次投递；消费者租约幂等；状态推进已在回调事务内完成，不经 MQ） |
 | `order-timeout-topic` | `OrderPaymentGatewayImpl` | `OrderTimeoutCloseRocketListener` | `String (orderNo)` | 延时关单（delayLevel=9，30min） |
 | `product-stock-change-topic` | —（仅有消费者，TD-9 考证为有意保留） | `ProductStockChangeRocketListener` | `StockChangeMsgDTO` | 库存变更幂等消费（接入点保留） |
 | `%DLQ%{consumerGroup}` | RocketMQ broker（重试耗尽自动转入） | `DlqAlertListeners`（TD-2，2026-10-07） | 同原消息 | 死信告警：ERROR 日志 + 消息体留痕，供人工重放；覆盖 order-paid / timeout 两个有生产者的组 |
@@ -243,15 +259,15 @@ sequenceDiagram
 
 | 维度 | 考点 | 标准答案 |
 |------|------|----------|
-| **幂等性** | 支付回调如何防止重复处理？ | 四层防御：验签 + 金额一致性比对（TD-5）→ 状态机条件更新（源状态守卫，影响行数 0 即跳过副作用）→ 事件仅在实际流转时发布（TD-6）→ MQ 消费端 SETNX 幂等键（24h TTL） |
+| **幂等性** | 支付回调与消息重投如何防止重复处理？ | 回调由验签 + 金额一致性 + 状态机条件更新守卫；只有实际流转才创建 Outbox 事件。消费者以稳定 `eventId` 领取 PROCESSING 租约，owner token 控制续期/完成/释放，DONE 保留 24h |
 | **回调验签** | 为什么必须验签？ | 防止伪造回调攻击，未验签等于将订单状态暴露给攻击者；使用支付宝公钥 RSA2 验证 |
 | **金额校验** | 验签过了为什么还要比对金额？（TD-5） | 验签只保证"确实是支付宝发的"，不保证"金额对"（异常单/重复通知场景）；回调 total_amount 与本地订单 BigDecimal.compareTo 不一致即拒绝履约 |
-| **事件不重复** | 重复回调会重复发 order_paid 吗？（TD-6） | 不会。状态机返回"是否实际流转"，只有实际流转才发布事件；E2E 断言重放 3 次事件计数恰为 1 |
+| **事件唯一** | 重复回调会创建多条 order_paid Outbox 吗？ | 不会。仅状态机实际流转时写 Outbox，且 `(event_type, aggregate_id)` 唯一约束兜底；Broker 已接收但 Outbox 未标 DONE 时仍可能重投，保持同一个 eventId |
 | **MQ 解耦** | 为什么不直接在回调里发货？ | 回调需快速返回 "success"（否则支付宝重试），发货/通知失败不应影响支付主链路 |
 | **延时消息** | 订单超时关闭如何实现？ | RocketMQ 延时消息 (delayLevel=9，30min) + 关单前二次确认（查支付宝）+ Job 40 分钟兜底关单（TD-7，防延时消息丢失） |
 | **回 "success"** | 不回或返回错误会怎样？ | 触发支付宝 24h 内 7 次重试，要求后端处理完全幂等 |
 | **RSA2** | 签名算法演进？ | RSA1 (SHA1) 已不安全，支付宝强制升级 RSA2 (SHA256WithRSA) |
-| **事务边界** | 为什么事件发布在事务外？ | 避免 MQ 发送在事务内导致事务 hold 时间过长，事务提交后再发消息 |
+| **事务边界** | 为什么把 Outbox 写入事务、MQ 发送放事务外？ | Outbox 行与订单/支付单/库存状态原子提交；网络发送交给事务外 Job，避免持有数据库事务等待 MQ |
 | **死信处理** | 消费重试耗尽后怎么办？（TD-2） | 进 `%DLQ%` 主题后由 DLQ 告警监听器打 ERROR 日志（消息体留痕），人工经控制台重放；告警监听消费成功不再投递 |
 
 ---
@@ -267,12 +283,14 @@ sequenceDiagram
 
 ### 8.2 补单补偿（原有职责）
 
-查询 `pay_order` 中创建超过 **5 分钟**且状态仍为 `WAIT_PAY` 的订单（`queryNoPayNotifyOrder()`），
+查询 `pay_order` 中创建超过 **5 分钟**且状态仍为 `WAIT_PAY` 的订单（`queryNoPayNotifyOrder()`；注意 `order_main` 的 INIT 在 DB 中存为 `CREATED`），
 逐个调用 `IAlipayQueryGateway.queryTradeSuccess()` 主动向支付宝核实交易状态
 （`code=10000 && tradeStatus=TRADE_SUCCESS` 双重校验），确认支付成功的订单执行补单
 （`changeOrderPaySuccess(orderNo, null)`——补单路径无支付宝交易号，tradeNo 传 null）。
 
-> ⚠️ **已知缺口（STUDY_GUIDE 附录 A-6）**：补单分支（`compensateNoPayNotify`，`NoPayNotifyOrderJob` L90-95）**无逐条 try/catch 隔离**，单条异常会上抛至 `exec` 总 catch（L77-79）中断整轮，兜底关单分支也被跳过；仅兜底关单分支（`compensateStaleUnpaidOrders` L108-115）有逐条隔离。已登记改进项，面试问到 Job 健壮性时如实作答。
+补单与异步回调共用 `OrderApplicationService → OrderTransactionService → OrderStateMachineServiceImpl`；
+状态机以 `order_main` 的源状态条件更新作为唯一并发裁判，只有影响 1 行的事务才更新支付单及扣减库存。
+扣库存失败时事务回滚，`pay_order` 保持 `WAIT_PAY`，后续 Job 轮次可重新查询并尝试；每笔异常单独记录，不阻断同轮其他订单。
 
 ### 8.3 兜底关单补偿（TD-7，2026-10-07）
 

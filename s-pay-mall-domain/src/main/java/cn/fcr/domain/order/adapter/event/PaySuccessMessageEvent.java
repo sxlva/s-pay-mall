@@ -41,6 +41,8 @@ public class PaySuccessMessageEvent extends BaseEvent<PaySuccessMessageEvent.Pay
     @AllArgsConstructor
     @NoArgsConstructor
     public static class PaySuccessMessage{
+        /** Outbox 事件唯一标识，重投时保持不变 */
+        private String eventId;
         /** 用户ID */
         private String userId;
         /** 交易流水号 */

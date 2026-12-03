@@ -4,7 +4,6 @@ import cn.fcr.domain.auth.login.gateway.IWeChatGateway;
 import cn.fcr.domain.mall.cart.service.IMallCartService;
 import cn.fcr.domain.mall.product.gateway.IIdempotentGateway;
 import cn.fcr.domain.mall.user.gateway.IUserBindingGateway;
-import cn.fcr.domain.order.adapter.event.IOrderEventPublisher;
 import cn.fcr.domain.order.gateway.IAlipayQueryGateway;
 import cn.fcr.domain.order.gateway.IOrderPaymentGateway;
 import cn.fcr.domain.order.gateway.IPayOrderGateway;
@@ -51,13 +50,13 @@ class OrderApplicationServiceTest {
     @Mock
     private PayOrderService payOrderService;
     @Mock
-    private IOrderEventPublisher orderEventPublisher;
-    @Mock
     private IOrderStateMachineService orderStateMachineService;
     @Mock
     private IPayOrderGateway payOrderGateway;
     @Mock
     private OrderTransactionService orderTransactionService;
+    @Mock
+    private StockRestoreApplicationService stockRestoreApplicationService;
     @Mock
     private IIdempotentGateway idempotentGateway;
     @Mock
@@ -96,14 +95,13 @@ class OrderApplicationServiceTest {
                 .thenReturn(orderWithStatus(orderNo, "INIT"))
                 .thenReturn(orderWithStatus(orderNo, "INIT"));
         when(alipayQueryGateway.queryTradeSuccess(orderNo)).thenReturn(true);
-        when(orderTransactionService.changeOrderPaySuccessInTransaction(orderNo)).thenReturn(true);
+        when(orderTransactionService.changeOrderPaySuccessInTransaction(orderNo, null)).thenReturn(true);
 
         assertTrue(orderApplicationService.handleTimeoutCloseOrder(orderNo));
 
         // 已支付：走履约事务，绝不关单
-        verify(orderTransactionService).changeOrderPaySuccessInTransaction(orderNo);
+        verify(orderTransactionService).changeOrderPaySuccessInTransaction(orderNo, null);
         verify(orderTransactionService, never()).cancelOrderInTransaction(orderNo);
-        verify(orderEventPublisher).publishPaySuccess(null, orderNo);
     }
 
     @Test
@@ -116,8 +114,8 @@ class OrderApplicationServiceTest {
         assertTrue(orderApplicationService.handleTimeoutCloseOrder(orderNo));
 
         verify(orderTransactionService).cancelOrderInTransaction(orderNo);
-        verify(orderStateMachineService).restoreStockForCancel(orderNo);
-        verify(orderTransactionService, never()).changeOrderPaySuccessInTransaction(orderNo);
+        verify(stockRestoreApplicationService).processOrder(orderNo);
+        verify(orderTransactionService, never()).changeOrderPaySuccessInTransaction(orderNo, null);
     }
 
     @Test
@@ -129,7 +127,7 @@ class OrderApplicationServiceTest {
 
         assertFalse(orderApplicationService.handleTimeoutCloseOrder(orderNo));
 
-        verify(orderStateMachineService, never()).restoreStockForCancel(orderNo);
+        verify(stockRestoreApplicationService, never()).processOrder(orderNo);
     }
 
     @Test
@@ -141,7 +139,6 @@ class OrderApplicationServiceTest {
         orderApplicationService.changeOrderPaySuccess(orderNo, tradeNo);
 
         // 晚到支付：不履约、不发布支付成功事件（error 日志明确待人工介入）
-        verify(orderTransactionService, never()).changeOrderPaySuccessInTransaction(orderNo);
-        verify(orderEventPublisher, never()).publishPaySuccess(tradeNo, orderNo);
+        verify(orderTransactionService, never()).changeOrderPaySuccessInTransaction(orderNo, tradeNo);
     }
 }

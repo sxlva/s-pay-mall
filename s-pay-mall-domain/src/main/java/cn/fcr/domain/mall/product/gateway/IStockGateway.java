@@ -1,6 +1,7 @@
 package cn.fcr.domain.mall.product.gateway;
 
-import java.util.List;
+import cn.fcr.domain.mall.product.model.valobj.StockCacheStatus;
+import cn.fcr.domain.mall.product.model.valobj.StockRestoreResult;
 
 /**
  * 库存网关接口，提供库存预扣减和恢复的原子操作能力。
@@ -40,26 +41,17 @@ public interface IStockGateway {
     long getStock(Long productId);
 
     /**
-     * 同步单个商品库存到 Redis（从数据库读取）
-     * 用于预热或缓存失效后的回填
+     * 将管理员明确设置的 MySQL 库存同步到 Redis 已存在的库存键。
+     * 若键缺失会触发全局降级，禁止借此自动修复丢失缓存。
      *
      * @param productId 商品ID
      * @return 同步后的库存值
      */
-    long syncStockFromDB(Long productId);
+    long syncAdminStockUpdate(Long productId);
 
     /**
-     * 批量同步商品库存到 Redis（从数据库读取）
-     * 用于应用启动时的全量预热
-     *
-     * @param productIds 商品ID列表
-     * @return 同步成功的商品数量
-     */
-    int batchSyncStock(List<Long> productIds);
-
-    /**
-     * 直接设置商品库存到 Redis
-     * 用于 MQ 消息同步更新
+     * 直接设置商品库存到 Redis 已存在的库存键
+     * 用于明确的管理员库存调整
      *
      * @param productId 商品ID
      * @param stock     库存值
@@ -74,18 +66,90 @@ public interface IStockGateway {
      *
      * @param productId 商品ID
      * @param quantity  扣减数量
-     * @return true=扣减成功，false=库存不足或已扣减过
+     * @return true=扣减成功，false=库存不足或商品不存在
+     * @throws RuntimeException 数据库操作异常；调用方应保证异常触发当前事务回滚
      */
     boolean syncDBStockDeduct(Long productId, Integer quantity);
 
     /**
-     * 同步恢复 MySQL 数据库库存
-     * 订单超时关闭或取消时调用，恢复已预扣的库存
-     * 使用乐观锁保证幂等性
+     * 查询 Redis 中的全局库存缓存状态哨兵。
      *
-     * @param productId 商品ID
-     * @param quantity  恢复数量
-     * @return true=恢复成功，false=商品不存在
+     * @return 缓存状态；哨兵不存在时返回 null，非法值按 DEGRADED 处理
      */
-    boolean syncDBStockRestore(Long productId, Integer quantity);
+    StockCacheStatus getCacheStatus();
+
+    /**
+     * 判断 Redis 全局缓存状态哨兵是否存在。
+     *
+     * @return 存在时为 true
+     */
+    boolean hasCacheStatusKey();
+
+    /**
+     * 设置 Redis 全局缓存状态哨兵。
+     *
+     * @param status 缓存状态
+     */
+    void setCacheStatus(StockCacheStatus status);
+
+    /**
+     * 检查商品库存键是否存在，不会从 MySQL 回填。
+     *
+     * @param productId 商品 ID
+     * @return 存在时为 true
+     */
+    boolean hasStockKey(Long productId);
+
+    /**
+     * 仅供首次安装初始化阶段写入库存缓存。
+     *
+     * @param productId 商品 ID
+     * @param stock     MySQL 库存
+     */
+    void initializeStockCache(Long productId, Integer stock);
+
+    /**
+     * 初始化新建商品的库存键；仅在缓存 READY 且该键不存在时创建。
+     *
+     * @param productId 商品 ID
+     * @param stock     商品库存
+     */
+    void addNewProductStock(Long productId, Integer stock);
+
+    /**
+     * 获取库存恢复任务的 Redis 侧租约。
+     *
+     * @param taskId       任务 ID
+     * @param productId    商品 ID
+     * @param ownerToken   处理者令牌
+     * @param leaseSeconds 租约秒数
+     * @return 是否已完成、成功领取、被其他处理者持有或缓存异常
+     */
+    StockRestoreResult acquireStockRestoreTask(String taskId, Long productId, String ownerToken, int leaseSeconds);
+
+    /**
+     * 使用当前 Redis 侧租约原子恢复库存并写入永久完成标记。
+     *
+     * @param taskId     任务 ID
+     * @param productId  商品 ID
+     * @param quantity   恢复数量
+     * @param ownerToken 处理者令牌
+     * @return Lua 脚本结果
+     */
+    StockRestoreResult restoreStockForTask(String taskId, Long productId, Integer quantity, String ownerToken);
+
+    /**
+     * 释放指定处理者的 Redis 侧租约；不会删除库存完成标记。
+     *
+     * @param taskId     任务 ID
+     * @param ownerToken 处理者令牌
+     */
+    void releaseStockRestoreTask(String taskId, String ownerToken);
+
+    /**
+     * 清理已在 MySQL 中长期确认为 DONE 的 Redis 幂等标记。
+     *
+     * @param taskId 已完成任务 ID
+     */
+    void removeStockRestoreDoneMarker(String taskId);
 }

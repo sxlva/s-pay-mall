@@ -66,15 +66,15 @@
 
 ---
 
-## 二、系统升级点设计集（已设计、暂不实现）
+## 二、系统升级点与实施状态
 
-> 每一项均已形成完整设计方案，因毕设范围、部署规模（单实例演示）所限**暂不实现**。答辩被追问"消息丢了怎么办 / 系统还能怎么改进"时可引用对应设计说明演进路径。
+> 本节记录已实现与待实施的可靠性升级点；待实施项因毕设范围、部署规模（单实例演示）所限暂不实现。
 
-**已实现的可靠性现状**：事务内状态推进 → 事务提交后发送 `order_paid` → 消费端 Redis SETNX 幂等 → RocketMQ 延时关单（delayLevel=9，30 分钟窗口）→ 关单前二次确认（查支付宝交易状态）→ 消费失败重试（`maxReconsumeTimes=5`）→ 死信队列（`%DLQ%` + consumerGroup，DLQ 告警监听器值守）→ 晚到支付显式异常路径（error 日志 + 人工核实标记）。
+**已实现的可靠性现状**：支付事务内状态推进并写入 Outbox → Outbox Job 至少一次投递 `order_paid` → 活跃支付消费者按稳定 `eventId` 使用 Redis PROCESSING 租约、owner fencing 和 DONE 状态 → RocketMQ 延时关单（delayLevel=9，30 分钟窗口）→ 关单前二次确认（查支付宝交易状态）→ 消费失败重试（`maxReconsumeTimes=5`）→ 死信队列（`%DLQ%` + consumerGroup，DLQ 告警监听器值守）→ 晚到支付显式异常路径（error 日志 + 人工核实标记）。
 
-### U-1 对账补偿 Job（消息丢失的最后一道保险）
+### U-1 对账补偿 Job（支付状态与关单兜底）
 
-**问题**：MQ 可能"发出时就丢"——进程在事务提交后、消息发送前崩溃，`order_paid` 永远不会出现，重试和 DLQ 都救不回来。
+**问题**：支付履约目前在回调事务内完成，Outbox 负责支付成功事件的可靠重投；U-1 尚未实现的支付对账分支用于兜底异常数据，不能替代 Outbox。
 
 **设计**：
 - **支付补偿**：定时扫描 `pay_order = PAID` 但商城主单未推进、且超过 5~10 分钟的订单，直接调用 `paySuccess` 补偿（状态机重复推进仅 warn，补偿与 MQ 消费并发安全）；
@@ -93,26 +93,28 @@
 
 **问题**："事务提交后发送"方案中，提交与发送之间仍有微小崩溃窗口。
 
-**设计**：
-- 支付回调事务内**同事务写入 outbox 表**：`id`、`biz_no`（唯一索引）、`topic`、`payload`、`status`、`retry_count`、`next_retry_time`；
-- 独立 Job 扫描待发送记录，同步发送并检查 `SendResult`；失败累加次数、按退避更新重试时间，超限告警；
-- 重扫重发是**期望行为**（at-least-once），消费端幂等保证无副作用；
-- 成功记录仅标记状态不物理删除，保留审计能力。
+**状态：已实现（2026-12-02）**：
+- 支付状态机实际流转成功后，在同一数据库事务写入 `order_event_outbox`；订单状态、支付单状态、MySQL 库存扣减或 Outbox 插入任一失败，整个事务回滚。
+- 表以 `event_id` 为主键，对 `(event_type, aggregate_id)` 建唯一约束；`payload` 中保存同一个 `event_id`，重试投递不重新生成 ID。
+- `OrderOutboxDispatchJob` 每 5 秒扫描并使用 `owner_token + lease_expire_time` 条件领取；RocketMQ `syncSend` 必须返回 `SEND_OK` 才标记 `DONE`，失败以指数退避安排重试，最长间隔 15 分钟，不因达到重试次数而丢弃记录。
+- Broker 已接收但 Outbox `DONE` 回写失败时允许重复投递，属于 at-least-once 语义；成功记录保留审计，不物理删除。消费者端目前仍使用既有 Redis 幂等策略，处理租约与事件 ID 去重属于 U-3 后续工作。
+- 存量数据库迁移：`docs/dev-ops/mysql/sql/2026-12-02-order-outbox-migration.sql`；全新安装 DDL：`docs/dev-ops/mysql/sql/s-pay-mall.sql`；升级步骤见 `docs/dev-ops/mysql/order-outbox-upgrade.md`。
 
 **备选取舍**：RocketMQ 事务消息（需实现回查接口）对本项目规模而言 outbox 更易理解与排查，故不选。
 
-**暂不实现**：当前发送窗口已极小，U-1 可兜住残余；全链路约 2~3 天。
+### U-3 消费幂等租约与事件 ID（订单支付事件已实现）
 
-### U-3 消费幂等升级：消费记录表替代 Redis 单键
+**问题**：旧版 `order_paid_notify:{orderNo}` SETNX 使用固定 24h PROCESSING 标记；消费者崩溃后只能等 TTL 自然过期，旧处理者也可能在新处理者接管后删除或覆盖状态。
 
-**问题**：现状 `order_paid_notify:{orderNo}` 一个 Redis 键同时表示"处理中"和"已完成"，存在两个竞态：①消费超时但业务已部分完成时重投被跳过 → 漏处理；②Redis 键设置与业务提交非原子，宕机中间态 → 可能重复执行。库存 handler 的 `stock:event:{changeType}:{businessNo}` 同问题。
+**状态：订单支付事件消费租约已实现（2026-12-02）**：
+- 消费端以 Outbox 稳定 `eventId` 为幂等标识；旧格式消息缺少 `eventId` 时，使用 `legacy-order-paid:{orderNo}` 兼容键并记录 WARN。
+- Redis Lua 原子领取 `PROCESSING:{ownerToken}`，租约 120 秒；每 30 秒续期，续期、释放和写入 `DONE` 均要求当前 owner token 匹配。
+- `DONE` 状态保留 24 小时；仍在租约中的重复消息抛异常触发 RocketMQ 重试，不会 ACK 后丢弃。处理异常仅允许当前 owner 释放租约，处理进程崩溃则租约过期后可重新领取。
+- Trigger Listener 只做消息协议适配；幂等与业务编排位于 Application，Redis/Lua 实现在 Infrastructure，遵守 DDD 依赖方向。
+- 外部微信通知仍不是事务性 exactly-once：通知 API 成功但 DONE 写入失败，或 Redis 数据丢失时仍可能重复通知；通知方法内部异常仍按现有规则记录日志，不触发消费重试。
+- `product-stock-change-topic` 没有生产者，仍是预留功能；现有库存 Handler 的旧 SETNX 不属于当前已接入的业务链路，不能描述为已完成租约升级。
 
-**设计**：
-- **推荐**：新增消费记录表 `(consumer_group, biz_no)` 唯一索引，插入记录与业务变更放**同一个 DB 事务**——宕机回滚则记录回滚、重投自然重执，提交成功则唯一索引天然拒重；
-- **备选**：Redis 拆双状态（`PROCESSING` 短 TTL + `DONE` 长 TTL），库存"检查+扣减"用 Lua 保证原子；一致性弱于 DB 方案；
-- **外部副作用（微信模板消息）无法进事务**，只能接受"至少一次"：重复发一条通知可接受（当前选择），或二期加通知记录表去重。
-
-**暂不实现**：当前 Redis SETNX + 异常释放已通过三场景 E2E，单机竞态窗口极小；DB 方案约 2~3 天。
+**取舍**：本阶段不新增消费记录表。支付通知本身无资金副作用，Redis 短租约、owner fencing 和稳定事件 ID 满足当前规模；若消费者未来承载资金/库存副作用，应重新评估数据库消费记录与业务事务原子化。
 
 ### U-4 Listener 异常分类处理
 
@@ -150,9 +152,9 @@ DB 存在 `role`、`role_permission`（12 行）、`user_role` 等 RBAC 表，�
 
 ### 演进顺序建议
 
-U-1 对账 Job（含 NoPayNotifyOrderJob 分布式锁）→ U-2 outbox → U-3 消费记录表 → U-4 异常分类 → U-5 DLQ 告警与重放。
+U-1 对账 Job（含 NoPayNotifyOrderJob 分布式锁）→ U-2 Outbox → U-3 消费租约与 eventId → U-4 异常分类 → U-5 DLQ 告警与重放。
 
-前一项落地会显著降低后一项的触发概率，整体呈"**兜底 → 治根因 → 加固 → 运维**"的递进结构。
+U-1 兜底 → U-2 Outbox 治发送窗口 → U-3 消费租约与事件 ID 加固 → U-4/U-5 运维，整体呈"**兜底 → 治根因 → 加固 → 运维**"的递进结构；U-2、活跃支付消费者的 U-3 已落地，U-4/U-5 仍按后续范围评估。
 
 ### 答辩引用索引
 

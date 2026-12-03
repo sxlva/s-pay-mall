@@ -171,8 +171,9 @@ import org.apache.ibatis.*;                // MyBatis
 
 > 消费规范见 [DEVELOPMENT_GUIDE.md §二](DEVELOPMENT_GUIDE.md)。
 
-- ✅ 消费幂等性: 使用 `messageId` 作为幂等键 + SETNX
-- ✅ 异常重试: 抛出 `RuntimeException` 触发重试，最多 3 次
+- ✅ 支付事件消费幂等: 使用稳定 `eventId`；PROCESSING 具有可续期租约，完成/释放均校验 owner token
+- ✅ 重复处理中消息: 仍处于租约内时不能 ACK 丢弃，必须交由 Broker 重试；租约过期可重新领取
+- ✅ 异常重试: 抛出异常触发重试，次数与 Listener 的 `maxReconsumeTimes` 一致（当前配置为 5）
 - ✅ 死信队列: 每个 Topic 配置 DLQ
 - ✅ 超时参数: `syncSend`/`convertAndSend` 设置超时（建议 3000ms）
 

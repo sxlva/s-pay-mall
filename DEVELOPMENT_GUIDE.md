@@ -132,8 +132,9 @@ src/
 
 | 规范 | 说明 |
 |------|------|
-| 消费幂等性 | 必须使用 SETNX 幂等键 (`messageId`) 防止重复消费 |
-| 异常重试 | 抛出 `RuntimeException` 触发重试，最多 3 次 |
+| 消费幂等性 | 活跃支付事件必须用稳定 `eventId`；`PROCESSING` 使用带 owner token 的限时租约，Lua 校验续租、完成与释放的所有权，`DONE` 状态保留 24h |
+| 重复处理中消息 | 不得 ACK 后丢弃；遇到仍有效的 `PROCESSING` 租约应抛异常交由 Broker 重试，租约到期后允许重新领取 |
+| 异常重试 | 抛出 `RuntimeException` 触发重试；最大次数按 Listener 的 `maxReconsumeTimes` 配置（当前支付、库存和关单 Listener 均为 5 次） |
 | 死信队列 | 每个 Topic 必须配置 DLQ |
 | 超时参数 | `syncSend` 和 `convertAndSend` 必须设置超时（建议 3000ms） |
 
@@ -141,8 +142,9 @@ src/
 
 | 场景 | Key 格式 | TTL |
 |------|---------|-----|
-| 库存变更 | `mall:stock:msg:processed:{messageId}` | 24h |
-| 通用幂等 | `{businessType}:event:{businessNo}` | 24h |
+| 支付成功事件 | `order:event:paid:{eventId}` | `PROCESSING` 120s 租约（续期）；`DONE` 24h |
+| 预留库存变更消费者 | `stock:event:{changeType}:{businessNo}` | 24h |
+| 通用幂等 | `stock:event:{businessType}:{businessNo}` | 24h |
 
 > **注意**: 幂等 key 的实际格式以代码实现为准（见 `IdempotentGatewayImpl`），文档与代码的差异已登记 ROADMAP。
 
@@ -157,7 +159,8 @@ src/
 | 微信 Access Token | `wechat:access_token:{appid}` | String | 110min |
 | 商品库存 | `mall:product:stock:{productId}` | RAtomicLong | 永久 |
 | 扫码登录 Token | `{ticket}` (直接作为 key) | String | 5min |
-| 库存变更幂等 | `mall:stock:msg:processed:{messageId}` | String | 24h |
+| 支付事件消费幂等 | `order:event:paid:{eventId}` | String | PROCESSING 租约 / DONE 24h |
+| 预留库存事件幂等 | `stock:event:{changeType}:{businessNo}` | String | 24h |
 | 购物车更新锁 | `lock:mall:cart:update:{productId}` | String | — |
 
 ### 3.2 Key 命名约定

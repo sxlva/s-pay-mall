@@ -4,7 +4,6 @@ import cn.fcr.domain.mall.cart.model.valobj.CartItemVO;
 import cn.fcr.domain.mall.cart.service.IMallCartService;
 import cn.fcr.domain.mall.product.gateway.IIdempotentGateway;
 import cn.fcr.domain.mall.user.gateway.IUserBindingGateway;
-import cn.fcr.domain.order.adapter.event.IOrderEventPublisher;
 import cn.fcr.domain.order.gateway.IOrderPaymentGateway;
 import cn.fcr.domain.order.gateway.IPayOrderGateway;
 import cn.fcr.domain.order.gateway.IMallOrderQueryGateway;
@@ -45,14 +44,14 @@ public class OrderApplicationService {
     private final IOrderPaymentGateway orderPaymentGateway;
     /** 支付单领域服务 */
     private final PayOrderService payOrderService;
-    /** 订单事件发布器 */
-    private final IOrderEventPublisher orderEventPublisher;
     /** 订单状态机服务（超时关单分流） */
     private final IOrderStateMachineService orderStateMachineService;
     /** 支付单网关（补偿查询等待支付的订单） */
     private final IPayOrderGateway payOrderGateway;
     /** 订单事务服务（内部使用） */
     private final OrderTransactionService orderTransactionService;
+    /** 取消订单后的 Redis 库存恢复补偿 */
+    private final StockRestoreApplicationService stockRestoreApplicationService;
     /** 幂等网关（P0-4：下单幂等守门） */
     private final IIdempotentGateway idempotentGateway;
     /** 订单查询网关（P1-3：支付成功通知编排） */
@@ -71,10 +70,10 @@ public class OrderApplicationService {
                                    IMallOrderService mallOrderService,
                                    IOrderPaymentGateway orderPaymentGateway,
                                    PayOrderService payOrderService,
-                                   IOrderEventPublisher orderEventPublisher,
                                    IOrderStateMachineService orderStateMachineService,
                                    IPayOrderGateway payOrderGateway,
                                    OrderTransactionService orderTransactionService,
+                                   StockRestoreApplicationService stockRestoreApplicationService,
                                    IIdempotentGateway idempotentGateway,
                                    IMallOrderQueryGateway mallOrderQueryGateway,
                                    IUserBindingGateway userBindingGateway,
@@ -84,10 +83,10 @@ public class OrderApplicationService {
         this.mallOrderService = mallOrderService;
         this.orderPaymentGateway = orderPaymentGateway;
         this.payOrderService = payOrderService;
-        this.orderEventPublisher = orderEventPublisher;
         this.orderStateMachineService = orderStateMachineService;
         this.payOrderGateway = payOrderGateway;
         this.orderTransactionService = orderTransactionService;
+        this.stockRestoreApplicationService = stockRestoreApplicationService;
         this.idempotentGateway = idempotentGateway;
         this.mallOrderQueryGateway = mallOrderQueryGateway;
         this.userBindingGateway = userBindingGateway;
@@ -274,8 +273,8 @@ public class OrderApplicationService {
     /**
      * 取消订单
      *
-     * <p>P1-2：事务内只做 DB 状态流转（{@link OrderTransactionService#cancelOrderInTransaction}），
-     * 库存恢复在事务提交后执行，避免 DB 回滚时 Redis 库存无法回滚导致超卖。</p>
+     * <p>取消状态流转与库存恢复任务在同一 MySQL 事务提交；事务提交后立即尝试恢复 Redis，
+     * 失败由持久化任务定时重试。</p>
      *
      * @param orderId 订单ID
      * @return 影响行数
@@ -361,7 +360,8 @@ public class OrderApplicationService {
     /**
      * 订单支付成功处理
      *
-     * <p>事务边界在 OrderTransactionService 中控制，事件发布在事务外执行。</p>
+     * <p>状态流转与 Outbox 事件写入在 OrderTransactionService 的同一事务中完成，
+     * 事件由后台任务在事务提交后投递。</p>
      *
      * @param orderNo 商户订单号（order_main.order_no）
      * @param tradeNo 支付宝交易号（回调 trade_no；补单等无交易号的场景可为 null）
@@ -377,17 +377,9 @@ public class OrderApplicationService {
         }
 
         // 事务内完成 DB 状态更新；仅当本次实际完成状态流转时才发布事件（TD-6：重复回调不再重复发事件）
-        boolean transitioned = orderTransactionService.changeOrderPaySuccessInTransaction(orderNo);
+        boolean transitioned = orderTransactionService.changeOrderPaySuccessInTransaction(orderNo, tradeNo);
         if (!transitioned) {
-            log.info("支付成功处理未发生状态流转（重复回调或订单不存在），跳过事件发布, orderNo={}", orderNo);
-            return;
-        }
-
-        // 事务提交后发布支付成功事件（失败不影响主流程）
-        try {
-            orderEventPublisher.publishPaySuccess(tradeNo, orderNo);
-        } catch (Exception e) {
-            log.warn("发布支付成功事件失败，orderNo: {}, error: {}", orderNo, e.getMessage());
+            log.info("支付成功处理未发生状态流转（重复回调或订单不存在），未创建 Outbox 事件, orderNo={}", orderNo);
         }
     }
 
@@ -496,9 +488,9 @@ public class OrderApplicationService {
      */
     private void restoreStockAfterCancel(String orderNo) {
         try {
-            orderStateMachineService.restoreStockForCancel(orderNo);
+            stockRestoreApplicationService.processOrder(orderNo);
         } catch (Exception e) {
-            log.error("取消订单后恢复库存失败，需人工补偿, orderNo={}", orderNo, e);
+            log.error("取消订单库存恢复即时处理失败，持久化任务将由定时任务重试, orderNo={}", orderNo, e);
         }
     }
 

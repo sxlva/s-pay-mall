@@ -9,10 +9,9 @@ package cn.fcr.domain.order.adapter.event;
 public interface IOrderEventPublisher {
 
     /**
-     * 发布支付成功事件
+     * 发布 Outbox 中持久化的支付成功事件。
      *
-     * @param tradeNo 第三方交易号
-     * @param orderNo 业务订单号
+     * @param message 支付成功消息，包含稳定的事件 ID
      */
-    void publishPaySuccess(String tradeNo, String orderNo);
+    void publishPaySuccess(PaySuccessMessageEvent.PaySuccessMessage message);
 }

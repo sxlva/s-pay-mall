@@ -25,12 +25,13 @@ temp/
 .vscode/
 .DS_Store
 Thumbs.db
+/.codex/
 
 # ======= 数据与环境配置 =======
 data/
-# 本地环境变量，不提交真实凭据
+# 本地环境变量
 **/.env
-# 环境变量模板允许提交
+# 环境变量模板
 !**/.env.example
 
 # ======= Maven =======
@@ -38,27 +39,19 @@ data/
 !**/src/main/**/target/
 !**/src/test/**/target/
 
-# 屏蔽 docker 挂载的所有运行时动态数据和日志
+# ======= Docker =======
 docs/dev-ops/rocketmq/store/
 docs/dev-ops/mysql/data/
 docs/dev-ops/**/*.log
 docs/dev-ops/**/data/
 docs/dev-ops/**/store/
-# RocketMQ 存储目录被手工重命名后的备份（如 store.bak-20261012，仅本地排查用）
+
+# ======= RocketMQ =======
 docs/dev-ops/**/*.bak-*/
 docs/dev-ops/rocketmq/logs/
 
-/docs/2027届毕业设计相关管理文件/
-/docs/thesis_template/
-/docs/JV-001_全端点盘点差异清单.md
-/docs/JV-002_重复接口识别调用矩阵.md
-/docs/s-pay-mall_进度明细管理表.xlsx
-/docs/~$论文初稿模板_小型在线支付商城系统的设计与实现.docx
-/docs/开题报告_修订版.docx
-/docs/毕业论文初稿模板_小型在线支付商城系统的设计与实现.docx
-/docs/JV001_其他AI分析.txt
-/docs/论文要求.txt
-/docs/JV-003_第三批迁移方案.md
-
 # 商品图片本地上传目录
 uploads/
+
+# ======= 其他 =======
+docs/thesis/

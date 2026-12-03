@@ -12,6 +12,7 @@ import cn.fcr.domain.mall.product.service.IMallProductService;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Objects;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 
@@ -65,6 +66,7 @@ public class MallProductServiceImpl implements IMallProductService {
 
     @Override
     public int saveProduct(ProductSaveCommand command) {
+        ProductEntity existing = command.getId() == null ? null : productRepository.findById(command.getId());
         ProductEntity product = ProductEntity.builder()
                 .id(command.getId())
                 .categoryId(command.getCategoryId())
@@ -77,8 +79,13 @@ public class MallProductServiceImpl implements IMallProductService {
                 .build();
         ProductEntity saved = productRepository.saveProduct(product);
 
-        // DB 保存成功后同步库存到 Redis
-        stockGateway.syncStockFromDB(saved.getId());
+        if (existing == null && saved.getStatus() != null && saved.getStatus() == 1) {
+            // 仅新建上架商品允许创建库存键；已有商品的缺失键不能在编辑流程中自动回填。
+            stockGateway.addNewProductStock(saved.getId(), saved.getStock());
+        } else if (existing != null && !Objects.equals(existing.getStock(), saved.getStock())) {
+            // 仅显式修改库存时更新已存在的 Redis 键，避免编辑商品资料覆盖下单预占。
+            stockGateway.syncAdminStockUpdate(saved.getId());
+        }
 
         return 1;
     }

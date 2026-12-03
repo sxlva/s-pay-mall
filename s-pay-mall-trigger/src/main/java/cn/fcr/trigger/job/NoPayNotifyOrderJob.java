@@ -88,9 +88,14 @@ public class NoPayNotifyOrderJob {
         if (null == orderIds || orderIds.isEmpty()) return;
 
         for (String orderId : orderIds) {
-            if (alipayQueryGateway.queryTradeSuccess(orderId)) {
-                // 补单路径仅确认支付成功，未取回支付宝交易号，tradeNo 传 null
-                orderApplicationService.changeOrderPaySuccess(orderId, null);
+            try {
+                if (alipayQueryGateway.queryTradeSuccess(orderId)) {
+                    // 补单路径仅确认支付成功，未取回支付宝交易号，tradeNo 传 null。
+                    // 必须复用应用服务和状态机条件更新，不绕过并发裁判直接扣库存。
+                    orderApplicationService.changeOrderPaySuccess(orderId, null);
+                }
+            } catch (Exception e) {
+                log.error("支付补单单条处理失败，继续处理后续订单: orderNo={}", orderId, e);
             }
         }
     }

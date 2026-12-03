@@ -9,7 +9,6 @@ package cn.fcr.domain.mall.product.gateway;
  * <ul>
  *   <li>库存变更 MQ 三处理器（deduct / restore / admin_update）</li>
  *   <li>订单创建幂等（order_create，P0-4）</li>
- *   <li>支付成功通知消费幂等（order_paid_notify，P0-4）</li>
  * </ul>
  *
  * @author 傅崇睿
@@ -24,7 +23,12 @@ public interface IIdempotentGateway {
     String BUSINESS_TYPE_ADMIN_UPDATE = "admin_update";
     /** 订单创建幂等（P0-4）：业务单号为客户端 requestId，或降级为 uid:{userId}） */
     String BUSINESS_TYPE_ORDER_CREATE = "order_create";
-    /** 支付成功通知消费幂等（P0-4）：业务单号为 orderNo */
+    /**
+     * 旧版支付通知消费幂等类型，保留兼容；新消费链路使用订单事件 ID 与租约网关。
+     *
+     * @deprecated 请使用 {@code IOrderEventIdempotencyGateway}
+     */
+    @Deprecated
     String BUSINESS_TYPE_ORDER_PAID_NOTIFY = "order_paid_notify";
 
     /**
